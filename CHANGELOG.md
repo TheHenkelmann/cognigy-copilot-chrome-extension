@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Diff Viewer: shows the stored commit message under each side’s snapshot select when a release is selected.
+- Releases & Snapshots overview: shows the stored commit message for each local release.
 - Diff Viewer: per-side „Projekt“ buttons (between snapshot select and settings) to copy/download the full project flows of that side (not only diffs).
 - Diff Viewer search: text/regex filter with ghosted non-matching flows and lines, per-side hit bubbles, scrollbar markers, and version-separated totals (deduped when both sides show the same snapshot).
 

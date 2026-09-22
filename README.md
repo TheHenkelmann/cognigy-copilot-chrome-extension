@@ -45,7 +45,7 @@ Chrome extension for [Cognigy.AI](https://www.cognigy.com/) — flow visualizati
 ### Diff Viewer
 
 - Compares the **current editor state** with **locally stored release snapshots** from release tooling
-- Flow list with status (added / removed / changed), Monaco diff editor, snapshot picker in the sidebar
+- Flow list with status (added / removed / changed), Monaco diff editor, snapshot picker per side with commit message
 
 ### Code Display
 

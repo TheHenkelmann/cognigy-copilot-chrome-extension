@@ -315,6 +315,7 @@
       ".ccp-rel-cleanup-item-main{flex:1;min-width:0;}",
       ".ccp-rel-cleanup-item-name{font-size:13px;font-weight:600;color:#eee;line-height:1.35;word-break:break-word;}",
       ".ccp-rel-cleanup-item-meta{font-size:11px;color:rgba(180,180,180,0.9);margin-top:3px;line-height:1.4;}",
+      ".ccp-rel-cleanup-item-commit{margin-top:6px;font-size:12px;line-height:1.4;color:#c8c8c8;white-space:pre-wrap;word-break:break-word;}",
       ".ccp-rel-cleanup-item-actions{display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;}",
       ".ccp-rel-cleanup-item-actions .ccp-rel-btn{padding:6px 10px;font-size:11px;white-space:nowrap;}",
       ".ccp-rel-cleanup-err{margin-top:6px;font-size:11px;line-height:1.4;color:#f87171;}",
@@ -337,6 +338,8 @@
       ".ccp-rel-diff-side-toolbar .ccp-rel-label{margin:0;font-size:11px;color:#858585;}",
       ".ccp-rel-diff-side-toolbar .ccp-rel-snap-row{width:100%;}",
       ".ccp-rel-diff-side-toolbar .ccp-rel-snap-select{width:100%;}",
+      ".ccp-rel-diff-commit{display:none;margin:0;padding:0;font-size:11px;line-height:1.4;color:#a0a0a0;white-space:pre-wrap;word-break:break-word;max-height:4.2em;overflow:hidden;}",
+      ".ccp-rel-diff-commit.ccp-on{display:block;}",
       ".ccp-rel-settings-card{max-width:480px;margin:10vh auto;padding:20px;border-radius:12px;background:#181b22;border:1px solid rgba(255,255,255,0.1);box-shadow:0 20px 60px rgba(0,0,0,0.5);}",
       ".ccp-rel-settings-row{margin-bottom:14px;}",
       ".ccp-rel-pw-wrap{display:flex;gap:8px;align-items:center;}",
@@ -2292,6 +2295,28 @@
     return info.ok ? info.release.flows || [] : [];
   }
 
+  function getDiffSideCommitMessage(ctx, sideValue) {
+    if (!sideValue || sideValue === DIFF_CURRENT_VALUE) return "";
+    const snap = findSnapshotByName(ctx.snapshots, sideValue);
+    const info = snapshotReleaseInfo(snap, ctx.releasesByName);
+    if (!info.ok || !info.release) return "";
+    return String(info.release.commit_message || "").trim();
+  }
+
+  function updateDiffSideCommitEl(commitEl, message) {
+    if (!commitEl) return;
+    const text = String(message || "").trim();
+    if (!text) {
+      commitEl.textContent = "";
+      commitEl.title = "";
+      commitEl.classList.remove("ccp-on");
+      return;
+    }
+    commitEl.textContent = text;
+    commitEl.title = text;
+    commitEl.classList.add("ccp-on");
+  }
+
   function getDiffOldFlows(ctx) {
     return resolveDiffSideFlows(ctx, ctx.selectedOldSide);
   }
@@ -2362,7 +2387,7 @@
     };
   }
 
-  function createDiffSideToolbar(labelText, selectClass) {
+  function createDiffSideToolbar(labelText, selectClass, commitClass) {
     const toolbar = el("div", "ccp-rel-diff-side-toolbar");
     toolbar.appendChild(el("label", "ccp-rel-label", labelText));
     const row = el("div", "ccp-rel-snap-row");
@@ -2380,9 +2405,13 @@
     row.appendChild(copyProjectBtn);
     row.appendChild(gearBtn);
     toolbar.appendChild(row);
+    const commitEl = el("div", "ccp-rel-diff-commit " + (commitClass || ""));
+    commitEl.setAttribute("aria-label", "Commit Message");
+    toolbar.appendChild(commitEl);
     return {
       toolbar: toolbar,
       select: select,
+      commitEl: commitEl,
       copyProjectBtn: copyProjectBtn,
       copyProjectLabel: copyProjectLabel,
       copyProjectDefaultHtml: copyIconButtonHtml(copyProjectLabel),
@@ -2435,8 +2464,8 @@
 
     const main = el("div", "ccp-rel-diff-main");
     const editorToolbar = el("div", "ccp-rel-diff-editor-toolbar");
-    const oldSide = createDiffSideToolbar("Alt", "ccp-rel-snap-select-old");
-    const newSide = createDiffSideToolbar("Neu", "ccp-rel-snap-select-new");
+    const oldSide = createDiffSideToolbar("Alt", "ccp-rel-snap-select-old", "ccp-rel-diff-commit-old");
+    const newSide = createDiffSideToolbar("Neu", "ccp-rel-snap-select-new", "ccp-rel-diff-commit-new");
     newSide.toolbar.classList.add("ccp-rel-diff-side-toolbar-new");
     editorToolbar.appendChild(oldSide.toolbar);
     editorToolbar.appendChild(newSide.toolbar);
@@ -2451,6 +2480,8 @@
       refs: {
         oldSelect: oldSide.select,
         newSelect: newSide.select,
+        oldCommitEl: oldSide.commitEl,
+        newCommitEl: newSide.commitEl,
         oldGearBtn: oldSide.gearBtn,
         newGearBtn: newSide.gearBtn,
         oldCopyProjectBtn: oldSide.copyProjectBtn,
@@ -3335,6 +3366,13 @@
     return parts.join(" · ");
   }
 
+  function releaseManageItemCommitMessage(snap, releasesByName) {
+    const name = String((snap && snap.name) || "");
+    const release = releasesByName && releasesByName[name];
+    if (!release) return "";
+    return String(release.commit_message || "").trim();
+  }
+
   function showDeleteError(row, err) {
     if (!row) return;
     const main = row.querySelector(".ccp-rel-cleanup-item-main") || row;
@@ -3416,6 +3454,13 @@
       }
       main.appendChild(nameRow);
       main.appendChild(el("div", "ccp-rel-cleanup-item-meta", releaseManageItemMeta(snap, releasesByName)));
+      const commitMsg = releaseManageItemCommitMessage(snap, releasesByName);
+      if (commitMsg) {
+        const commitEl = el("div", "ccp-rel-cleanup-item-commit", commitMsg);
+        commitEl.title = commitMsg;
+        commitEl.setAttribute("aria-label", "Commit Message");
+        main.appendChild(commitEl);
+      }
       const actions = el("div", "ccp-rel-cleanup-item-actions");
       const delSnapBtn = el("button", "ccp-rel-btn", "Delete Only Snapshot");
       const delBothBtn = el("button", "ccp-rel-btn ccp-rel-btn-danger", "Delete Snapshot and Release");
@@ -3610,6 +3655,8 @@
     return {
       oldSelect: rootEl.querySelector(".ccp-rel-snap-select-old"),
       newSelect: rootEl.querySelector(".ccp-rel-snap-select-new"),
+      oldCommitEl: rootEl.querySelector(".ccp-rel-diff-commit-old"),
+      newCommitEl: rootEl.querySelector(".ccp-rel-diff-commit-new"),
       oldGearBtn: rootEl.querySelector(
         ".ccp-rel-diff-side-toolbar:not(.ccp-rel-diff-side-toolbar-new) .ccp-rel-snap-gear"
       ),
@@ -3625,6 +3672,8 @@
   function refreshDiffViewerUi(ctx, refs) {
     populateDiffSideSelect(refs.oldSelect, ctx.snapshots, ctx.releasesByName, ctx.selectedOldSide);
     populateDiffSideSelect(refs.newSelect, ctx.snapshots, ctx.releasesByName, ctx.selectedNewSide);
+    updateDiffSideCommitEl(refs.oldCommitEl, getDiffSideCommitMessage(ctx, ctx.selectedOldSide));
+    updateDiffSideCommitEl(refs.newCommitEl, getDiffSideCommitMessage(ctx, ctx.selectedNewSide));
     refreshDiffSearch(ctx, refs);
     updateDiffEditorModels(ctx, refs.diffHost);
   }
