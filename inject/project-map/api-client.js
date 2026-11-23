@@ -21,7 +21,10 @@
     return;
   }
 
-  const API_BASE = "/new/v2.0";
+  /** Resolved per call: `/v2.0` (new UI) or `/new/v2.0` (older UIs), detected from UI traffic. */
+  function apiBase() {
+    return CCP.apiPrefix ? CCP.apiPrefix.base() : "/v2.0";
+  }
   const LLM_RESOURCE = "/largelanguagemodels";
   // Aligned with the `state.js` fetch intercept so its existing
   // "own-fetch" guard short-circuits even if the api-client ends up
@@ -216,61 +219,61 @@
       // Flows
       listFlows(projectId) {
         if (!projectId) return Promise.resolve([]);
-        return listAll(API_BASE + "/flows", { projectId });
+        return listAll(apiBase() + "/flows", { projectId });
       },
       getFlow(flowId) {
-        return getSingle(API_BASE + "/flows/" + String(flowId));
+        return getSingle(apiBase() + "/flows/" + String(flowId));
       },
       getChart(flowId) {
-        return getSingle(API_BASE + "/flows/" + String(flowId) + "/chart");
+        return getSingle(apiBase() + "/flows/" + String(flowId) + "/chart");
       },
       getNode(flowId, nodeId) {
-        return getSingle(API_BASE + "/flows/" + String(flowId) + "/chart/nodes/" + String(nodeId));
+        return getSingle(apiBase() + "/flows/" + String(flowId) + "/chart/nodes/" + String(nodeId));
       },
       patchNode(flowId, nodeId, body) {
         return patchSingle(
-          API_BASE + "/flows/" + String(flowId) + "/chart/nodes/" + String(nodeId),
+          apiBase() + "/flows/" + String(flowId) + "/chart/nodes/" + String(nodeId),
           body || {}
         );
       },
       listChartNodes(flowId) {
-        return listAll(API_BASE + "/flows/" + String(flowId) + "/chart/nodes", {});
+        return listAll(apiBase() + "/flows/" + String(flowId) + "/chart/nodes", {});
       },
 
       // Extensions
       listExtensions(projectId) {
         if (!projectId) return Promise.resolve([]);
-        return listAll(API_BASE + "/extensions", { projectId });
+        return listAll(apiBase() + "/extensions", { projectId });
       },
       getExtension(extensionId) {
-        return getSingle(API_BASE + "/extensions/" + String(extensionId));
+        return getSingle(apiBase() + "/extensions/" + String(extensionId));
       },
 
       // LLMs (Cognigy v2.0 resource name is largelanguagemodels, not llms)
       listLlms(projectId) {
         if (!projectId) return Promise.resolve([]);
-        return listAll(API_BASE + LLM_RESOURCE, { projectId });
+        return listAll(apiBase() + LLM_RESOURCE, { projectId });
       },
       getLlm(llmId) {
-        return getSingle(API_BASE + LLM_RESOURCE + "/" + String(llmId));
+        return getSingle(apiBase() + LLM_RESOURCE + "/" + String(llmId));
       },
       testLlm(llmId) {
-        return postSingle(API_BASE + LLM_RESOURCE + "/" + String(llmId) + "/test");
+        return postSingle(apiBase() + LLM_RESOURCE + "/" + String(llmId) + "/test");
       },
 
       // Connections
       listConnections(projectId) {
         if (!projectId) return Promise.resolve([]);
-        return listAll(API_BASE + "/connections", { projectId });
+        return listAll(apiBase() + "/connections", { projectId });
       },
       getConnection(connectionId) {
-        return getSingle(API_BASE + "/connections/" + String(connectionId));
+        return getSingle(apiBase() + "/connections/" + String(connectionId));
       },
     };
   }
 
   pm.apiConstants = {
-    API_BASE,
+    apiBase,
     OWN_FETCH_MARKER_HEADER,
     OWN_FETCH_MARKER_VALUE,
     DEFAULT_PAGE_SIZE,

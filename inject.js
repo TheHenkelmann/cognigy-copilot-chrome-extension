@@ -25,6 +25,7 @@
 
   const runtimeModules = [
     "inject/core/logger.js",
+    "inject/core/api-prefix.js",
     "inject/core/snackbar.js",
     "inject/core/snackbar-format.js",
     "inject/core/websocket.js",

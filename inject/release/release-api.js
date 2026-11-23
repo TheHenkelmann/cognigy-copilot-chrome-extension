@@ -10,7 +10,10 @@
   api.__bootstrapped = true;
 
   const LOG_PREFIX = "[CCP release-api]";
-  const API_BASE = "/new/v2.0";
+  /** Resolved per call: `/v2.0` (new UI) or `/new/v2.0` (older UIs), detected from UI traffic. */
+  function apiBase() {
+    return CCP.apiPrefix ? CCP.apiPrefix.base() : "/v2.0";
+  }
   const MARKER_HEADER = "x-cognigy-copilot-naming";
   const MARKER_VALUE = "1";
   const TASK_POLL_MS = 1500;
@@ -174,7 +177,7 @@
   }
 
   api.listSnapshots = async function listSnapshots(projectId) {
-    const items = await listAll(API_BASE + "/snapshots", {
+    const items = await listAll(apiBase() + "/snapshots", {
       projectId: projectId,
       sort: "createdAt:desc",
     });
@@ -184,33 +187,33 @@
   };
 
   api.listEndpoints = async function listEndpoints(projectId) {
-    return listAll(API_BASE + "/endpoints", { projectId: projectId });
+    return listAll(apiBase() + "/endpoints", { projectId: projectId });
   };
 
   api.getEndpoint = async function getEndpoint(endpointId) {
-    return fetchJson("GET", API_BASE + "/endpoints/" + String(endpointId));
+    return fetchJson("GET", apiBase() + "/endpoints/" + String(endpointId));
   };
 
   api.deleteSnapshot = async function deleteSnapshot(snapshotId) {
-    return fetchJson("DELETE", API_BASE + "/snapshots/" + String(snapshotId));
+    return fetchJson("DELETE", apiBase() + "/snapshots/" + String(snapshotId));
   };
 
   api.createSnapshot = async function createSnapshot(payload) {
-    return fetchJson("POST", API_BASE + "/snapshots", payload || {});
+    return fetchJson("POST", apiBase() + "/snapshots", payload || {});
   };
 
   api.packageSnapshot = async function packageSnapshot(snapshotId) {
-    return fetchJson("POST", API_BASE + "/snapshots/" + String(snapshotId) + "/package");
+    return fetchJson("POST", apiBase() + "/snapshots/" + String(snapshotId) + "/package");
   };
 
   api.createDownloadLink = async function createDownloadLink(snapshotId, projectId) {
-    return fetchJson("POST", API_BASE + "/snapshots/" + String(snapshotId) + "/downloadlink", {
+    return fetchJson("POST", apiBase() + "/snapshots/" + String(snapshotId) + "/downloadlink", {
       projectId: projectId,
     });
   };
 
   api.getTask = async function getTask(taskId) {
-    return fetchJson("GET", API_BASE + "/tasks/" + String(taskId));
+    return fetchJson("GET", apiBase() + "/tasks/" + String(taskId));
   };
 
   api.listTasksByIds = async function listTasksByIds(projectId, taskIds) {
@@ -220,7 +223,7 @@
 
     // GET /v2.0/tasks `filter` is the task TYPE (e.g. runPlaybook), not _id — see API docs.
     try {
-      const page = await fetchJson("GET", API_BASE + "/tasks", null, {
+      const page = await fetchJson("GET", apiBase() + "/tasks", null, {
         projectId: projectId,
         filter: "runPlaybook",
         sort: "createdAt:desc",
@@ -329,7 +332,7 @@
   }
 
   api.listPlaybooks = async function listPlaybooks(projectId) {
-    const playbooks = await listAll(API_BASE + "/playbooks", { projectId: projectId });
+    const playbooks = await listAll(apiBase() + "/playbooks", { projectId: projectId });
     return sortPlaybooksByName(playbooks);
   };
 
@@ -339,7 +342,7 @@
   }
 
   api.listLocales = async function listLocales(projectId) {
-    return listAll(API_BASE + "/locales", { projectId: projectId });
+    return listAll(apiBase() + "/locales", { projectId: projectId });
   };
 
   api.getPrimaryLocale = async function getPrimaryLocale(projectId) {
@@ -363,19 +366,22 @@
   };
 
   api.runPlaybook = async function runPlaybook(playbookId, body) {
-    return fetchJson("POST", API_BASE + "/playbooks/" + String(playbookId) + "/schedule", body || {});
+    return fetchJson("POST", apiBase() + "/playbooks/" + String(playbookId) + "/schedule", body || {});
   };
 
   // A scheduled run's task reaching status "done" only means the run finished
   // executing — not that its assertions passed. The actual pass/fail verdict
   // lives on the Playbook run object (status: "successful" | "failed").
   api.getPlaybookRun = async function getPlaybookRun(playbookId, playbookRunId) {
-    return fetchJson("GET", API_BASE + "/playbooks/" + String(playbookId) + "/runs/" + String(playbookRunId));
+    return fetchJson(
+      "GET",
+      apiBase() + "/playbooks/" + String(playbookId) + "/runs/" + String(playbookRunId)
+    );
   };
 
   api.listPlaybookRuns = async function listPlaybookRuns(playbookId, opts) {
     const o = opts || {};
-    const page = await fetchJson("GET", API_BASE + "/playbooks/" + String(playbookId) + "/runs", null, {
+    const page = await fetchJson("GET", apiBase() + "/playbooks/" + String(playbookId) + "/runs", null, {
       projectId: o.projectId,
       sort: o.sort || "createdAt:desc",
       limit: o.limit || 25,

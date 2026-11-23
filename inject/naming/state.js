@@ -5,7 +5,6 @@
   const NAMING_LOG_PREFIX = "[CognigyCopilot:Naming]";
   const OWN_FETCH_MARKER_HEADER = "x-cognigy-copilot-naming";
   const OWN_FETCH_MARKER_VALUE = "1";
-  const API_VERSION_SEGMENT = "/new/v2.0";
   const NAMING_DEBUG_VERBOSE = false;
   const ENABLE_NAMING_INTERCEPT = window === window.top;
 
@@ -13,6 +12,28 @@
     console.log(NAMING_LOG_PREFIX, "Skipping naming intercept in non-top frame");
     console.log(LOG_PREFIX, "inject.js setup complete at", performance.now());
     return;
+  }
+
+  /** Path after the Cognigy API version segment (`/v2.0` or `/new/v2.0`), or null. */
+  function apiRest(pathname) {
+    if (CCP.apiPrefix) return CCP.apiPrefix.rest(pathname);
+    // api-prefix.js missing (e.g. stale manifest): never throw inside the patched fetch/XHR.
+    const m = /^(?:\/new)?\/v2\.0(\/.*)?$/i.exec(String(pathname || ""));
+    return m ? m[1] || "" : null;
+  }
+
+  /** Version prefix to use for the extension's own API requests. */
+  function apiBase() {
+    return CCP.apiPrefix ? CCP.apiPrefix.base() : "/v2.0";
+  }
+
+  const COGNIGY_HOST_RE = /(^|\.)(cognigy\.(cloud|ai)|telekomcloud\.com)$/i;
+
+  /** True for Cognigy REST API URLs (known Cognigy host + `/v2.0` or `/new/v2.0` path). */
+  function isCognigyApiUrl(urlObj) {
+    return (
+      !!urlObj && COGNIGY_HOST_RE.test(String(urlObj.hostname || "")) && apiRest(urlObj.pathname) !== null
+    );
   }
 
   function namingLogDebug(message, meta) {
@@ -549,8 +570,8 @@
 
   function rememberApiContext(urlObj, authHeader) {
     if (!urlObj) return;
-    const isCognigyApiRoute =
-      typeof urlObj.pathname === "string" && urlObj.pathname.startsWith(API_VERSION_SEGMENT + "/");
+    const isCognigyApiRoute = isCognigyApiUrl(urlObj);
+    if (isCognigyApiRoute && CCP.apiPrefix) CCP.apiPrefix.observe(urlObj.pathname);
     if (isCognigyApiRoute && urlObj.origin && namingState.baseUrl !== urlObj.origin) {
       namingState.baseUrl = urlObj.origin;
       console.log(NAMING_LOG_PREFIX, "captured baseUrl", namingState.baseUrl);
@@ -589,22 +610,22 @@
 
   function isFlowsListRoute(urlObj) {
     if (!urlObj) return false;
-    return urlObj.pathname === API_VERSION_SEGMENT + "/flows" && !!urlObj.searchParams.get("projectId");
+    return apiRest(urlObj.pathname) === "/flows" && !!urlObj.searchParams.get("projectId");
   }
 
   function isChartRoute(urlObj) {
     if (!urlObj) return false;
-    return /^\/new\/v2\.0\/flows\/[a-z0-9]{24}\/chart$/i.test(urlObj.pathname);
+    return /^\/flows\/[a-z0-9]{24}\/chart$/i.test(apiRest(urlObj.pathname) || "");
   }
 
   function isCreateNodeRoute(urlObj) {
     if (!urlObj) return false;
-    return /^\/new\/v2\.0\/flows\/[a-z0-9]{24}\/chart\/nodes$/i.test(urlObj.pathname);
+    return /^\/flows\/[a-z0-9]{24}\/chart\/nodes$/i.test(apiRest(urlObj.pathname) || "");
   }
 
   function isPatchNodeRoute(urlObj) {
     if (!urlObj) return false;
-    return /^\/new\/v2\.0\/flows\/[a-z0-9]{24}\/chart\/nodes\/[a-z0-9]{24}$/i.test(urlObj.pathname);
+    return /^\/flows\/[a-z0-9]{24}\/chart\/nodes\/[a-z0-9]{24}$/i.test(apiRest(urlObj.pathname) || "");
   }
 
   function isDeleteNodeRoute(urlObj) {
@@ -612,12 +633,14 @@
   }
 
   function extractFlowIdFromPath(pathname) {
-    const match = pathname.match(/^\/new\/v2\.0\/flows\/([a-z0-9]{24})(?:\/|$)/i);
+    const match = String(apiRest(pathname) || "").match(/^\/flows\/([a-z0-9]{24})(?:\/|$)/i);
     return match ? match[1] : "";
   }
 
   function extractNodeIdFromPatchPath(pathname) {
-    const match = pathname.match(/^\/new\/v2\.0\/flows\/[a-z0-9]{24}\/chart\/nodes\/([a-z0-9]{24})$/i);
+    const match = String(apiRest(pathname) || "").match(
+      /^\/flows\/[a-z0-9]{24}\/chart\/nodes\/([a-z0-9]{24})$/i
+    );
     return match ? match[1] : "";
   }
 
@@ -5965,7 +5988,7 @@
     }
     namingLogDebug("ensureChartForFlow cache miss, fetching chart", { flowId: flowKey });
     try {
-      const chartUrl = namingState.baseUrl + API_VERSION_SEGMENT + "/flows/" + flowKey + "/chart";
+      const chartUrl = namingState.baseUrl + apiBase() + "/flows/" + flowKey + "/chart";
       const chartData = await fetchJsonWithAuth(chartUrl);
       setChartCache(flowKey, chartData);
       return namingState.chartCache.get(flowKey);
@@ -5980,7 +6003,7 @@
     const flowKey = String(flowId);
     if (!namingState.baseUrl) return null;
     try {
-      const chartUrl = namingState.baseUrl + API_VERSION_SEGMENT + "/flows/" + flowKey + "/chart";
+      const chartUrl = namingState.baseUrl + apiBase() + "/flows/" + flowKey + "/chart";
       const chartData = await fetchJsonWithAuth(chartUrl);
       setChartCache(flowKey, chartData);
       namingLogDebug("chart refreshed", { flowId: flowKey, reason: reason || "unknown" });
@@ -6011,12 +6034,7 @@
     namingLogDebug("node details cache miss, fetching", { key });
     try {
       const url =
-        namingState.baseUrl +
-        API_VERSION_SEGMENT +
-        "/flows/" +
-        String(flowId) +
-        "/chart/nodes/" +
-        String(nodeId);
+        namingState.baseUrl + apiBase() + "/flows/" + String(flowId) + "/chart/nodes/" + String(nodeId);
       const details = await fetchJsonWithAuth(url);
       namingState.nodeDetailsCache.set(key, details);
       upsertNodeInChartCache(flowId, details, { skipValidation: true, skipDetailRefreshMark: true });
@@ -6303,12 +6321,7 @@
     }
 
     const url =
-      namingState.baseUrl +
-      API_VERSION_SEGMENT +
-      "/flows/" +
-      String(flowId) +
-      "/chart/nodes/" +
-      String(nodeId);
+      namingState.baseUrl + apiBase() + "/flows/" + String(flowId) + "/chart/nodes/" + String(nodeId);
     const updated = await patchJsonWithAuth(url, patch);
     const nodeForMap = updated && typeof updated === "object" ? updated : Object.assign({}, fullNode, patch);
     if (ctx.map && typeof ctx.map.handleNodePatchedFromIntercept === "function") {
@@ -6547,10 +6560,14 @@
       }
 
       const authHeader = extractAuthHeader(req, init);
-      rememberApiContext(urlObj, authHeader);
+      try {
+        rememberApiContext(urlObj, authHeader);
+      } catch (e) {
+        console.warn(NAMING_LOG_PREFIX, "rememberApiContext failed (request forwarded unchanged)", e);
+      }
 
       const method = String(req.method || "GET").toUpperCase();
-      const isApiRoute = urlObj.pathname.startsWith(API_VERSION_SEGMENT + "/");
+      const isApiRoute = isCognigyApiUrl(urlObj);
       namingLogDebug("route classification", {
         method,
         pathname: urlObj.pathname,
@@ -6705,7 +6722,11 @@
         (this.__cognigyReqHeaders && this.__cognigyReqHeaders.Authorization) ||
         "";
       if (urlObj) {
-        rememberApiContext(urlObj, authHeader);
+        try {
+          rememberApiContext(urlObj, authHeader);
+        } catch (e) {
+          console.warn(NAMING_LOG_PREFIX, "rememberApiContext failed (request forwarded unchanged)", e);
+        }
       }
 
       if (urlObj && !this.__cognigyResponseCacheHooked) {
@@ -6771,7 +6792,7 @@
         });
       }
 
-      if (!urlObj || !urlObj.pathname.startsWith(API_VERSION_SEGMENT + "/")) {
+      if (!isCognigyApiUrl(urlObj)) {
         return originalSend.apply(this, arguments);
       }
 

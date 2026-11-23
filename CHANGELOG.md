@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Diff/project text exports include the flow id in brackets, e.g. `=== Flow: Name [id] (changed) ===`.
 - Diff Viewer search: min. 2 characters, count-only scan for the flow list, decorations only for the selected flow, match/decoration caps, and chunked scanning so large projects stay responsive.
 
+### Fixed
+
+- Cognigy UIs that call the API under `/v2.0/...` (without `/new`) no longer bypass the extension; the API prefix (`/v2.0` or `/new/v2.0`) is now detected from UI traffic (`inject/core/api-prefix.js`). Base URL and token are only captured from Cognigy hosts.
+- Errors in the fetch/XHR interceptors no longer break the host page's requests.
+
 ## [0.2.0] - 2026-07-16
 
 ### Added

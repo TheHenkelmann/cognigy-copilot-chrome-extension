@@ -1,6 +1,7 @@
 import { vi } from "vitest";
 
 const MODULE_IMPORTS = {
+  "inject/core/api-prefix.js": () => import("../../inject/core/api-prefix.js"),
   "inject/naming/naming-engine.js": () => import("../../inject/naming/naming-engine.js"),
   "inject/naming/node-create-defaults.js": () => import("../../inject/naming/node-create-defaults.js"),
   "inject/project-map/node-constants.js": () => import("../../inject/project-map/node-constants.js"),
