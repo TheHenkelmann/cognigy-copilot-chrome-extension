@@ -28,6 +28,7 @@
     "inject/core/api-prefix.js",
     "inject/core/snackbar.js",
     "inject/core/snackbar-format.js",
+    "inject/core/ui-defaults.js",
     "inject/core/websocket.js",
     "inject/core/message-bridge.js",
     "inject/vendor/js-yaml/js-yaml.shim.js",
