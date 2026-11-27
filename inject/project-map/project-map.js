@@ -9,7 +9,10 @@
  *
  *   - API access goes through `apiClient` (built by `api-client.js`); the
  *     bearer token + base URL come from `setApiContext(...)`.
- *   - Persistence lives in IndexedDB via `storage` (built by `storage.js`).
+ *   - No persistence: every page load re-reads the whole project from the
+ *     API. An earlier IndexedDB cache gated reloads on `lastChanged` and
+ *     served stale nodes (phantom "missing node reference" issues); `init()`
+ *     purges those legacy entries via `storage`.
  *   - Issue detection uses the pure-function helpers in `issues.js`.
  *   - Structured execution-order JSON is built by `structured-json.js`.
  *
@@ -22,15 +25,18 @@
  *   - Constructor is cheap, sets up empty caches.
  *   - `setApiContext({ bearerToken, baseUrl })` is called as soon as the
  *     UI hands us credentials; the first such call auto-fires `init()`.
- *   - `init()` hydrates from IndexedDB, then does a `_syncFromApi` and
- *     `_loadExtensions` / `_loadLlms` / `_loadConnections` in parallel.
+ *   - `init()` does a full `_syncFromApi` and then `_loadExtensions` /
+ *     `_loadLlms` / `_loadConnections`. Issues stay empty until it finished.
+ *   - UI mutations that arrive while a sync runs are remembered and the
+ *     affected flows are re-fetched once the sync result is in place.
  *
  * Events (all `CustomEvent`):
- *   - `init-started`, `init-finished` (detail: { fromStorage, durationMs })
+ *   - `init-started`, `init-finished` (detail: { durationMs })
  *   - `flows-changed`, `chart-changed` (detail: { flowId })
  *   - `extensions-changed`, `llms-changed`, `connections-changed`
  *   - `issues-changed` (detail: { issues, currentFlowId })
  *   - `load-progress` (detail: { stage, done, total })
+ *   - `load-problems-changed` (detail: { stages, flows }) — see `loadProblems`
  *   - `error` (detail: { stage, error })
  */
 (function ccpProjectMapClassModule() {
@@ -53,16 +59,26 @@
 
   const LOG_PREFIX = "[CCP project-map]";
 
-  const FLOW_FETCH_CONCURRENCY = 16;
-  const NODE_FETCH_CONCURRENCY = 16;
+  // The API client caps in-flight requests globally; these only bound how
+  // many flows / nodes are queued at once.
+  const FLOW_FETCH_CONCURRENCY = 4;
+  const NODE_FETCH_CONCURRENCY = 8;
   const EXTENSION_FETCH_CONCURRENCY = 16;
   const LLM_TEST_CONCURRENCY = 16;
   const CONNECTION_FETCH_CONCURRENCY = 16;
   const RECOMPUTE_DEBOUNCE_MS = 220;
 
+  let legacyStoragePurged = false;
+
   // ---------------------------------------------------------------------
   // Tiny utilities
   // ---------------------------------------------------------------------
+
+  function describeError(e) {
+    if (!e) return "unknown error";
+    if (e.status) return "HTTP " + e.status;
+    return String(e.message || e);
+  }
 
   function isPlainObject(v) {
     return v && typeof v === "object" && !Array.isArray(v);
@@ -291,7 +307,17 @@
       this._currentFlowId = "";
       this._initialized = false;
       this._initPromise = null;
-      this._loadedFromStorage = false;
+      this._generation = 0; // bumped on project switch; stale loads drop their results
+
+      // Flows touched by UI mutations while `_syncFromApi` runs; re-fetched
+      // after the sync result replaced `_flows`.
+      this._syncDepth = 0;
+      this._dirtyDuringSync = new Set();
+
+      // What could not be loaded in the last init/reload. Checks that
+      // depend on missing data are skipped instead of reporting phantoms.
+      this._stageProblems = new Map(); // stage → message
+      this._flowProblems = new Map(); // flowId → message
 
       this._recomputeTimer = null;
       this._suppressRecompute = 0;
@@ -347,6 +373,34 @@
 
     get issues() {
       return this._issues.slice();
+    }
+
+    /** True once the first full load finished (issues are only computed afterwards). */
+    get initialized() {
+      return this._initialized;
+    }
+
+    /** True while `_syncFromApi` is replacing the flow list. */
+    get isSyncing() {
+      return this._syncDepth > 0;
+    }
+
+    /**
+     * What the last load could not fetch.
+     * @returns {{ stages: Array<{stage: string, message: string}>, flows: Array<{flowId: string, flowName: string, message: string}> }}
+     */
+    get loadProblems() {
+      const self = this;
+      const stages = [];
+      this._stageProblems.forEach(function (message, stage) {
+        stages.push({ stage: stage, message: message });
+      });
+      const flows = [];
+      this._flowProblems.forEach(function (message, flowId) {
+        const f = self.getFlow(flowId);
+        flows.push({ flowId: flowId, flowName: String((f && f.name) || flowId), message: message });
+      });
+      return { stages: stages, flows: flows };
     }
 
     getFlow(flowId) {
@@ -408,6 +462,9 @@
       const next = String(projectId || "");
       if (next === this._projectId) return;
       this._projectId = next;
+      // Loads still running for the previous project see the bumped
+      // generation and drop their results instead of writing them here.
+      this._generation++;
       this._initialized = false;
       this._initPromise = null;
       this._flows = [];
@@ -422,6 +479,9 @@
       this._chartNodeRefToId.clear();
       this._chartNodeIdToRef.clear();
       this._issues = [];
+      this._dirtyDuringSync.clear();
+      this._stageProblems.clear();
+      this._flowProblems.clear();
       if (next && this._apiContext.bearerToken && this._apiContext.baseUrl) {
         this.init().catch(function () {});
       }
@@ -443,138 +503,123 @@
       this._emit("load-progress", { stage, done, total });
     }
 
+    _emitLoadProblems() {
+      this._emit("load-problems-changed", this.loadProblems);
+    }
+
     // ----- init / reload ---------------------------------------------
 
     init() {
       if (this._initPromise) return this._initPromise;
       const map = this;
+      const gen = this._generation;
       const t0 = performance.now();
       map._emit("init-started", { projectId: map._projectId });
+      map._purgeLegacyStorage();
       this._initPromise = (async function () {
-        let fromStorage = false;
-        try {
-          fromStorage = await map._loadFromStorage();
-        } catch (e) {
-          console.warn(LOG_PREFIX, "loadFromStorage failed", e);
-        }
-        map._loadedFromStorage = fromStorage;
-        if (fromStorage) {
-          map._suppressRecompute++;
-          try {
-            map._emit("flows-changed", {});
-            map._emit("extensions-changed", {});
-            map._emit("llms-changed", {});
-            map._emit("connections-changed", {});
-          } finally {
-            map._suppressRecompute--;
-          }
-        }
-
-        // Always sync the flow list (last_changed-based) and re-load
-        // extensions / LLMs / connections from the API so the in-memory
-        // snapshot is current. We run them sequentially with concurrent
-        // inner fan-out — much like the Python `__init__`.
-        try {
-          await map._syncFromApi({ force: !fromStorage });
-        } catch (e) {
-          map._emit("error", { stage: "sync", error: e });
-          console.warn(LOG_PREFIX, "syncFromApi failed", e);
-        }
-        try {
-          await map._loadExtensions();
-        } catch (e) {
-          map._emit("error", { stage: "extensions", error: e });
-          console.warn(LOG_PREFIX, "loadExtensions failed", e);
-        }
-        try {
-          await map._loadLlms();
-        } catch (e) {
-          map._emit("error", { stage: "llms", error: e });
-          console.warn(LOG_PREFIX, "loadLlms failed", e);
-        }
-        try {
-          await map._loadConnections();
-        } catch (e) {
-          map._emit("error", { stage: "connections", error: e });
-          console.warn(LOG_PREFIX, "loadConnections failed", e);
-        }
+        await map._loadAll();
+        if (gen !== map._generation) return;
         map._initialized = true;
-        map._scheduleSave();
         map._scheduleRecompute(0);
         map._emitProgress("done", 1, 1);
-        const durationMs = performance.now() - t0;
-        map._emit("init-finished", { fromStorage, durationMs });
+        map._emit("init-finished", { durationMs: performance.now() - t0 });
       })();
       return this._initPromise;
     }
 
-    async reload(opts) {
-      const o = opts || {};
+    /** Always a full reload; `opts` is accepted for backwards compatibility. */
+    async reload() {
+      const gen = this._generation;
       this._emit("init-started", { projectId: this._projectId, isReload: true });
       const t0 = performance.now();
-      try {
-        await this._syncFromApi({ force: !!o.force });
-      } catch (e) {
-        this._emit("error", { stage: "sync", error: e });
-      }
-      try {
-        await this._loadExtensions();
-      } catch (e) {
-        this._emit("error", { stage: "extensions", error: e });
-      }
-      try {
-        await this._loadLlms();
-      } catch (e) {
-        this._emit("error", { stage: "llms", error: e });
-      }
-      try {
-        await this._loadConnections();
-      } catch (e) {
-        this._emit("error", { stage: "connections", error: e });
-      }
-      this._scheduleSave();
+      await this._loadAll();
+      if (gen !== this._generation) return;
+      this._initialized = true;
       this._scheduleRecompute(0);
-      const durationMs = performance.now() - t0;
       this._emit("init-finished", {
-        fromStorage: false,
         isReload: true,
-        durationMs,
+        durationMs: performance.now() - t0,
       });
+    }
+
+    /** Full project load. Stage failures are recorded, never thrown. */
+    async _loadAll() {
+      const map = this;
+      this._stageProblems.clear();
+      this._flowProblems.clear();
+      await this._runStage("sync", function () {
+        return map._syncFromApi({ force: true });
+      });
+      await this._runStage("extensions", function () {
+        return map._loadExtensions();
+      });
+      await this._runStage("llms", function () {
+        return map._loadLlms();
+      });
+      await this._runStage("connections", function () {
+        return map._loadConnections();
+      });
+      this._emitLoadProblems();
+    }
+
+    async _runStage(stage, run) {
+      const gen = this._generation;
+      try {
+        await run();
+        if (gen === this._generation) this._stageProblems.delete(stage);
+        return true;
+      } catch (e) {
+        if (gen !== this._generation) return false;
+        this._stageProblems.set(stage, describeError(e));
+        this._emit("error", { stage, error: e });
+        console.warn(LOG_PREFIX, stage + " failed", e);
+        return false;
+      }
     }
 
     async reloadFlow(flowId, opts) {
       if (!flowId || !this._apiClient) return null;
       const o = opts || {};
       const sid = String(flowId);
+      const gen = this._generation;
+      // A running sync replaces `_flows` with what it fetched earlier;
+      // re-apply this flow once that happened.
+      if (this._syncDepth > 0) this._dirtyDuringSync.add(sid);
       try {
         const flowObj = await this._apiClient.getFlow(sid);
         if (!flowObj) return null;
-        const idx = this._flows.findIndex(function (f) {
-          return idOf(f) === sid;
-        });
-        const cached = idx >= 0 ? this._flows[idx] : null;
+        const before = this.getFlow(sid);
         const apiLc = lastChangedOf(flowObj);
-        const cachedLc = lastChangedOf(cached);
+        const cachedLc = lastChangedOf(before);
         const record = Object.assign({}, flowObj);
-        if (o.force || cached === null || apiLc > cachedLc) {
+        if (o.force || before === null || apiLc > cachedLc) {
           record.nodes = o.chartOnly
             ? await this._loadChartNodesForFlowId(sid)
             : await this._loadNodesForFlowId(sid);
         } else {
-          record.nodes = (cached && cached.nodes && cached.nodes.slice()) || [];
+          record.nodes = (before && before.nodes && before.nodes.slice()) || [];
         }
+        if (gen !== this._generation) return null;
+        // Look the index up after the awaits: `_flows` may have been replaced.
+        const idx = this._flows.findIndex(function (f) {
+          return idOf(f) === sid;
+        });
         if (idx < 0) this._flows.push(record);
         else this._flows[idx] = record;
         this._sortFlows();
         this._rebuildChartReferenceMaps();
         const chart = buildChartEntryFromMergedNodes(record.nodes, []);
         this._chartEntries.set(sid, chart);
-        this._scheduleSave();
         this._emit("chart-changed", { flowId: sid });
         this._emit("flows-changed", {});
+        this._emitLoadProblems();
         this._scheduleRecompute();
         return record;
       } catch (e) {
+        if (gen === this._generation && this.getFlow(sid)) {
+          this._flowProblems.set(sid, describeError(e));
+          this._emitLoadProblems();
+        }
         this._emit("error", { stage: "reloadFlow", error: e, flowId: sid });
         console.warn(LOG_PREFIX, "reloadFlow failed", flowId, e);
         return null;
@@ -585,11 +630,18 @@
       if (!flowId || !nodeId || !this._apiClient) return null;
       const sid = String(flowId);
       const nidStr = String(nodeId);
+      const gen = this._generation;
+      if (this._syncDepth > 0) this._dirtyDuringSync.add(sid);
       try {
         const chart = await this._apiClient.getChart(sid);
         const relMap = relationsMapFromChart(chart);
         const detailed = await this._apiClient.getNode(sid, nidStr);
         if (!detailed) return null;
+        let flowFresh = null;
+        try {
+          flowFresh = await this._apiClient.getFlow(sid);
+        } catch (_) {}
+        if (gen !== this._generation) return null;
         mergeTopologyIntoNode(detailed, relMap);
         const rec = this.getFlow(sid);
         if (rec) {
@@ -606,18 +658,14 @@
           rec.nodes = nodes;
           const chartEntry = buildChartEntryFromMergedNodes(nodes, []);
           this._chartEntries.set(sid, chartEntry);
-        }
-        try {
-          const flowFresh = await this._apiClient.getFlow(sid);
-          if (flowFresh && rec) {
+          if (flowFresh) {
             Object.keys(flowFresh).forEach(function (k) {
               if (k !== "nodes") rec[k] = flowFresh[k];
             });
           }
-        } catch (_) {}
+        }
         this._sortFlows();
         this._rebuildChartReferenceMaps();
-        this._scheduleSave();
         this._emit("chart-changed", { flowId: sid });
         this._scheduleRecompute();
         return detailed;
@@ -628,91 +676,42 @@
     }
 
     async reloadExtensions() {
-      try {
-        await this._loadExtensions();
-        this._scheduleSave();
-      } catch (e) {
-        this._emit("error", { stage: "extensions", error: e });
-      }
+      const map = this;
+      await this._runStage("extensions", function () {
+        return map._loadExtensions();
+      });
+      this._emitLoadProblems();
+      this._scheduleRecompute();
     }
 
     async reloadLlms() {
-      try {
-        await this._loadLlms();
-        this._scheduleSave();
-      } catch (e) {
-        this._emit("error", { stage: "llms", error: e });
-      }
+      const map = this;
+      await this._runStage("llms", function () {
+        return map._loadLlms();
+      });
+      this._emitLoadProblems();
+      this._scheduleRecompute();
     }
 
     async reloadConnections() {
-      try {
-        await this._loadConnections();
-        this._scheduleSave();
-      } catch (e) {
-        this._emit("error", { stage: "connections", error: e });
-      }
-    }
-
-    // ----- storage ----------------------------------------------------
-
-    async _loadFromStorage() {
-      if (!this._storage || !this._projectId) return false;
-      const payload = await this._storage.loadProjectMap(this._projectId);
-      if (!payload || typeof payload !== "object") return false;
-      if (payload.project_id && String(payload.project_id) !== this._projectId) {
-        return false;
-      }
-      this._flows = Array.isArray(payload.flows) ? payload.flows : [];
-      this._sortFlows();
-      this._rebuildChartReferenceMaps();
-      this._chartEntries.clear();
-      for (let i = 0; i < this._flows.length; i++) {
-        const f = this._flows[i];
-        const id = idOf(f);
-        if (!id) continue;
-        const nodes = Array.isArray(f.nodes) ? f.nodes : [];
-        this._chartEntries.set(id, buildChartEntryFromMergedNodes(nodes, []));
-      }
-      this._extensionSpecs.clear();
-      const cachedExts = Array.isArray(payload.extensions) ? payload.extensions : [];
-      for (let i = 0; i < cachedExts.length; i++) {
-        const spec = cachedExts[i];
-        if (!spec || typeof spec !== "object") continue;
-        const key = String(spec.extension || "") + "\x00" + String(spec.type || "");
-        this._extensionSpecs.set(key, spec);
-      }
-      this._llms = Array.isArray(payload.llms) ? payload.llms : [];
-      this._connections = Array.isArray(payload.connections) ? payload.connections : [];
-      this._connectionsByRef.clear();
-      for (let i = 0; i < this._connections.length; i++) {
-        const r = referenceIdOf(this._connections[i]);
-        if (r) this._connectionsByRef.set(r, this._connections[i]);
-      }
-      return true;
-    }
-
-    _serializeForStorage() {
-      const exts = [];
-      this._extensionSpecs.forEach(function (v) {
-        exts.push(v);
+      const map = this;
+      await this._runStage("connections", function () {
+        return map._loadConnections();
       });
-      return {
-        project_id: this._projectId,
-        flows: this._flows,
-        extensions: exts,
-        llms: this._llms,
-        connections: this._connections,
-      };
+      this._emitLoadProblems();
+      this._scheduleRecompute();
     }
 
-    _scheduleSave() {
-      if (!this._storage || !this._projectId) return;
-      try {
-        this._storage.scheduleSave(this._serializeForStorage());
-      } catch (e) {
-        console.warn(LOG_PREFIX, "scheduleSave failed", e);
-      }
+    // ----- legacy storage ---------------------------------------------
+
+    /** Drop project maps an earlier version cached in IndexedDB (once per page). */
+    _purgeLegacyStorage() {
+      if (legacyStoragePurged) return;
+      if (!this._storage || typeof this._storage.clearProjectMaps !== "function") return;
+      legacyStoragePurged = true;
+      this._storage.clearProjectMaps().catch(function (e) {
+        console.warn(LOG_PREFIX, "purging legacy project-map cache failed", e);
+      });
     }
 
     // ----- sync / load helpers ---------------------------------------
@@ -777,15 +776,21 @@
       return out;
     }
 
+    /**
+     * Chart + one detail GET per node. Nodes whose detail GET fails keep
+     * only the chart summary (no `config`) and the flow is recorded in
+     * `loadProblems`; config-based checks skip such nodes.
+     */
     async _loadNodesForFlowId(flowId) {
       if (!this._apiClient || !flowId) return [];
       const sid = String(flowId);
+      const gen = this._generation;
       const chart = await this._apiClient.getChart(sid);
-      if (!chart) return [];
-      const summaries = Array.isArray(chart.nodes) ? chart.nodes : [];
-      if (!summaries.length) return [];
-      const relMap = relationsMapFromChart(chart);
+      const summaries = chart && Array.isArray(chart.nodes) ? chart.nodes : [];
+      const relMap = relationsMapFromChart(chart || {});
       const map = this;
+      let failed = 0;
+      let lastError = null;
       const results = await parallelMap(
         summaries,
         async function (summary) {
@@ -795,7 +800,8 @@
           try {
             detail = await map._apiClient.getNode(sid, nid);
           } catch (e) {
-            // Use summary alone if detail fetch fails.
+            failed++;
+            lastError = e;
             map._log("getNode failed", sid, nid, e);
           }
           const merged = mergeNodeDetail(summary, detail);
@@ -807,6 +813,21 @@
           map._emitProgress("flow-nodes:" + sid, done, total);
         }
       );
+      if (gen === this._generation) {
+        if (failed) {
+          this._flowProblems.set(
+            sid,
+            failed +
+              " of " +
+              summaries.length +
+              " node details could not be loaded (" +
+              describeError(lastError) +
+              ")"
+          );
+        } else {
+          this._flowProblems.delete(sid);
+        }
+      }
       const out = [];
       for (let i = 0; i < results.length; i++) {
         const r = results[i];
@@ -815,9 +836,37 @@
       return out;
     }
 
+    /**
+     * Replace the flow list with what the API returns. Flows changed by UI
+     * mutations meanwhile are re-fetched afterwards (see `_dirtyDuringSync`).
+     */
     async _syncFromApi(opts) {
       if (!this._apiClient || !this._projectId) return;
-      const force = !!(opts && opts.force);
+      const gen = this._generation;
+      this._syncDepth++;
+      let ok = false;
+      try {
+        await this._syncFlowsFromApi(!!(opts && opts.force), gen);
+        ok = true;
+      } finally {
+        this._syncDepth--;
+        // On failure `_flows` was not replaced, so the mutations already
+        // landed in the live list and need no re-fetch.
+        if (!ok && this._syncDepth === 0) this._dirtyDuringSync.clear();
+      }
+      if (gen !== this._generation || this._syncDepth > 0) return;
+      const dirty = Array.from(this._dirtyDuringSync);
+      this._dirtyDuringSync.clear();
+      if (!dirty.length) return;
+      const map = this;
+      await Promise.all(
+        dirty.map(function (flowId) {
+          return map.reloadFlow(flowId, { force: true });
+        })
+      );
+    }
+
+    async _syncFlowsFromApi(force, gen) {
       this._emitProgress("flows-list", 0, 1);
       const flowList = await this._apiClient.listFlows(this._projectId);
       this._emitProgress("flows-list", 1, 1);
@@ -836,17 +885,6 @@
         const id = idOf(this._flows[i]);
         if (id) cachedById.set(id, this._flows[i]);
       }
-      const apiIds = new Set();
-      for (let i = 0; i < flowList.length; i++) {
-        const id = idOf(flowList[i]);
-        if (id) apiIds.add(id);
-      }
-      // Drop removed flows.
-      const kept = [];
-      for (let i = 0; i < this._flows.length; i++) {
-        if (apiIds.has(idOf(this._flows[i]))) kept.push(this._flows[i]);
-      }
-      this._flows = kept;
 
       const toReload = [];
       const merged = [];
@@ -881,18 +919,21 @@
             map._emitProgress("flows-load", done, total);
           }
         );
+        if (gen !== this._generation) return;
         for (let i = 0; i < toReload.length; i++) {
           const r = results[i];
           if (r && r.ok) {
             toReload[i].flow.nodes = r.value || [];
           } else {
+            // Chart GET failed: an empty node list makes reference checks
+            // into this flow treat it as "not indexed" and skip.
             toReload[i].flow.nodes = [];
-            if (r && !r.ok) {
-              this._log("loadNodesForFlowId failed", toReload[i].id, r.error);
-            }
+            this._flowProblems.set(toReload[i].id, describeError(r && r.error));
+            this._log("loadNodesForFlowId failed", toReload[i].id, r && r.error);
           }
         }
       }
+      if (gen !== this._generation) return;
 
       this._flows = merged;
       this._sortFlows();
@@ -910,9 +951,11 @@
 
     async _loadExtensions() {
       if (!this._apiClient || !this._projectId) return;
+      const gen = this._generation;
       this._emitProgress("extensions-list", 0, 1);
       const items = await this._apiClient.listExtensions(this._projectId);
       this._emitProgress("extensions-list", 1, 1);
+      if (gen !== this._generation) return;
       if (!Array.isArray(items) || !items.length) {
         this._extensionSpecs.clear();
         this._extensionConnectionDefs.clear();
@@ -920,6 +963,8 @@
         return;
       }
       const map = this;
+      let failed = 0;
+      let lastError = null;
       const results = await parallelMap(
         items,
         async function (item) {
@@ -928,6 +973,8 @@
           try {
             return await map._apiClient.getExtension(id);
           } catch (e) {
+            failed++;
+            lastError = e;
             map._log("getExtension failed", id, e);
             return null;
           }
@@ -937,6 +984,7 @@
           map._emitProgress("extensions", done, total);
         }
       );
+      if (gen !== this._generation) return;
 
       const specs = new Map();
       const connDefs = new Map();
@@ -1002,13 +1050,27 @@
       this._extensionSpecs = specs;
       this._extensionConnectionDefs = connDefs;
       this._emit("extensions-changed", {});
+      if (failed) {
+        // Recorded as a stage problem by `_runStage`; extension checks are
+        // skipped so missing specs don't show up as unregistered node types.
+        throw new Error(
+          failed +
+            " of " +
+            items.length +
+            " extensions could not be loaded (" +
+            describeError(lastError) +
+            ")"
+        );
+      }
     }
 
     async _loadLlms() {
       if (!this._apiClient || !this._projectId) return;
+      const gen = this._generation;
       this._emitProgress("llms-list", 0, 1);
       const items = await this._apiClient.listLlms(this._projectId);
       this._emitProgress("llms-list", 1, 1);
+      if (gen !== this._generation) return;
       if (!Array.isArray(items) || !items.length) {
         this._llms = [];
         this._emit("llms-changed", {});
@@ -1058,6 +1120,7 @@
           map._emitProgress("llm-tests", done, total);
         }
       );
+      if (gen !== this._generation) return;
       for (let i = 0; i < ids.length; i++) {
         const r = tests[i];
         const target = byId.get(ids[i]);
@@ -1079,9 +1142,11 @@
 
     async _loadConnections() {
       if (!this._apiClient || !this._projectId) return;
+      const gen = this._generation;
       this._emitProgress("connections-list", 0, 1);
       const items = await this._apiClient.listConnections(this._projectId);
       this._emitProgress("connections-list", 1, 1);
+      if (gen !== this._generation) return;
       if (!Array.isArray(items) || !items.length) {
         this._connections = [];
         this._connectionsByRef.clear();
@@ -1107,6 +1172,7 @@
           map._emitProgress("connections", done, total);
         }
       );
+      if (gen !== this._generation) return;
       const fetched = [];
       const byRef = new Map();
       for (let i = 0; i < results.length; i++) {
@@ -1124,53 +1190,52 @@
 
     // ----- intercept hooks -------------------------------------------
 
+    /**
+     * Merge a flow list the Cognigy UI fetched. Only additive: the UI may
+     * request a single page or a filtered list, so flows missing from it
+     * are kept. A flow whose `lastChanged` moved is re-fetched as a whole —
+     * metadata and nodes are never mixed from different points in time.
+     */
     handleFlowsListResponse(items) {
       if (!Array.isArray(items)) return;
-      // Keep a fresh flow list (last-changed-aware diff against cache).
-      let changed = false;
+      if (!this._initialized || this._syncDepth > 0) {
+        // The running (or upcoming) init fetches its own complete list.
+        if (!this._initialized && !this._initPromise && this._apiContext.bearerToken) {
+          this.init().catch(function () {});
+        }
+        return;
+      }
       const known = new Map();
       for (let i = 0; i < this._flows.length; i++) {
         const id = idOf(this._flows[i]);
-        if (id) known.set(id, this._flows[i]);
+        if (id) known.set(id, i);
       }
-      const apiIds = new Set();
-      const merged = [];
+      const toReload = [];
+      let added = false;
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         const id = idOf(it);
         if (!id) continue;
-        apiIds.add(id);
-        const cached = known.get(id);
-        const apiLc = lastChangedOf(it);
-        const cachedLc = lastChangedOf(cached);
-        if (!cached) {
-          changed = true;
-          merged.push(Object.assign({}, it, { nodes: [] }));
-        } else {
-          const updated = Object.assign({}, cached, it);
-          if (!Array.isArray(updated.nodes)) updated.nodes = Array.isArray(cached.nodes) ? cached.nodes : [];
-          if (apiLc > cachedLc) changed = true;
-          merged.push(updated);
+        if (!known.has(id)) {
+          // New flow: metadata now, nodes via reloadFlow below.
+          this._flows.push(Object.assign({}, it, { nodes: [] }));
+          known.set(id, this._flows.length - 1);
+          toReload.push(id);
+          added = true;
+        } else if (lastChangedOf(it) > lastChangedOf(this._flows[known.get(id)])) {
+          toReload.push(id);
         }
       }
-      // Detect removals.
-      for (let i = 0; i < this._flows.length; i++) {
-        const id = idOf(this._flows[i]);
-        if (id && !apiIds.has(id)) changed = true;
-      }
-      this._flows = merged;
-      this._sortFlows();
-      this._rebuildChartReferenceMaps();
-      if (changed) this._emit("flows-changed", {});
-      if (this._initialized) {
+      if (added) {
+        this._sortFlows();
+        this._rebuildChartReferenceMaps();
+        this._emit("flows-changed", {});
         this._scheduleRecompute();
       }
-      this._scheduleSave();
-      // If this is our first time seeing flows and we never initialized,
-      // kick off a background init for the heavier per-flow data.
-      if (!this._initialized && !this._initPromise && this._apiContext.bearerToken) {
-        this.init().catch(function () {});
-      }
+      const map = this;
+      toReload.forEach(function (id) {
+        map.reloadFlow(id, { force: true }).catch(function () {});
+      });
     }
 
     handleChartResponse(flowId, chartData) {
@@ -1215,10 +1280,10 @@
       this._rebuildChartReferenceMaps();
       this._chartEntries.set(sid, buildChartEntryFromMergedNodes(merged, chartData.relations || []));
       this._emit("chart-changed", { flowId: sid });
-      this._scheduleSave();
 
-      // Kick off background detail fetches if we have an API client.
-      if (needsDetail.length && this._apiClient) {
+      // A running sync fetches every node detail anyway and then replaces
+      // this record, so skip the duplicate detail GETs.
+      if (needsDetail.length && this._apiClient && this._syncDepth === 0) {
         this._fetchMissingNodeDetails(sid, needsDetail);
       } else {
         this._scheduleRecompute();
@@ -1228,13 +1293,16 @@
     _fetchMissingNodeDetails(flowId, list) {
       const map = this;
       const sid = String(flowId);
+      const gen = this._generation;
+      let failed = 0;
+      let lastError = null;
       // Don't block; fire-and-forget.
       parallelMap(
         list,
         async function (entry) {
           try {
             const detail = await map._apiClient.getNode(sid, entry.nodeId);
-            if (!detail) return null;
+            if (!detail || gen !== map._generation) return null;
             const flow = map.getFlow(sid);
             if (!flow || !Array.isArray(flow.nodes)) return null;
             for (let i = 0; i < flow.nodes.length; i++) {
@@ -1252,6 +1320,8 @@
             }
             return detail;
           } catch (e) {
+            failed++;
+            lastError = e;
             return null;
           }
         },
@@ -1260,12 +1330,22 @@
           map._emitProgress("flow-nodes:" + sid, done, total);
         }
       ).then(function () {
+        if (gen !== map._generation) return;
         const chart = map.getFlow(sid);
         if (chart && Array.isArray(chart.nodes)) {
           map._chartEntries.set(sid, buildChartEntryFromMergedNodes(chart.nodes, []));
         }
+        const hadProblem = map._flowProblems.has(sid);
+        if (failed) {
+          map._flowProblems.set(
+            sid,
+            failed + " node details could not be loaded (" + describeError(lastError) + ")"
+          );
+        } else {
+          map._flowProblems.delete(sid);
+        }
+        if (failed || hadProblem) map._emitLoadProblems();
         map._scheduleRecompute();
-        map._scheduleSave();
       });
     }
 
@@ -1291,9 +1371,9 @@
       this._rebuildChartReferenceMaps();
       this._emit("chart-changed", { flowId: sid });
       this._scheduleRecompute();
-      this._scheduleSave();
       // Force-reload for topology updates after a delete (next/children
-      // pointers on sibling nodes will have shifted).
+      // pointers on sibling nodes will have shifted). During a sync this
+      // also marks the flow for a re-fetch after the sync.
       if (this._apiClient) {
         this.reloadFlow(sid, { force: true }).catch(function () {});
       }
@@ -1304,6 +1384,8 @@
       const sid = String(flowId);
       const nid = idOf(node);
       if (!nid) return;
+      // The sync may have fetched this flow before the mutation.
+      if (this._syncDepth > 0) this._dirtyDuringSync.add(sid);
       let flow = this.getFlow(sid);
       if (!flow) {
         flow = { _id: sid, id: sid, nodes: [] };
@@ -1332,12 +1414,17 @@
       this._rebuildChartReferenceMaps();
       this._emit("chart-changed", { flowId: sid });
       this._scheduleRecompute();
-      this._scheduleSave();
     }
 
     // ----- issue detection / structured JSON -------------------------
 
+    /**
+     * Empty until the first full load finished: before that, node lists are
+     * incomplete and every check would risk phantom findings. Checks whose
+     * input failed to load are skipped (see `loadProblems`).
+     */
     findFlowNodeIssues() {
+      if (!this._initialized) return [];
       const self = this;
       return issuesMod.scanProject({
         flows: this._flows,
@@ -1346,6 +1433,11 @@
         connectionsByRef: this._connectionsByRef,
         extensionSpecs: this._extensionSpecs,
         chartEntriesByFlowId: this._chartEntries,
+        skipChecks: {
+          extensions: this._stageProblems.has("extensions"),
+          llms: this._stageProblems.has("llms"),
+          connections: this._stageProblems.has("connections"),
+        },
         getChartCacheEntry: function (flowId) {
           const local = self.getChartEntry(flowId);
           if (local && local.nodesByRefId && local.nodesByRefId.size > 0) {

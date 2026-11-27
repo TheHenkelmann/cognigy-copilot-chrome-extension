@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The Cognigy switches "Show last node" and "Follow flow" are turned off automatically after every page load (`inject/core/ui-defaults.js`). For the rest of the session you can turn them back on.
 - Diff/project text exports include the flow id in brackets, e.g. `=== Flow: Name [id] (changed) ===`.
 - Diff Viewer search: min. 2 characters, count-only scan for the flow list, decorations only for the selected flow, match/decoration caps, and chunked scanning so large projects stay responsive.
 
@@ -23,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Cognigy UIs that call the API under `/v2.0/...` (without `/new`) no longer bypass the extension; the API prefix (`/v2.0` or `/new/v2.0`) is now detected from UI traffic (`inject/core/api-prefix.js`). Base URL and token are only captured from Cognigy hosts.
 - Errors in the fetch/XHR interceptors no longer break the host page's requests.
+- Phantom issues after a page reload (e.g. missing node references that disappeared after a manual refresh):
+  - The project map no longer caches projects in IndexedDB. Every page load fetches the full project; old cache entries are deleted.
+  - Issues are only shown once the first full load has finished.
+  - UI flow-list responses no longer drop flows or mark flows as current without their nodes. Changed flows are re-fetched.
+  - Flows the UI changes during a load are re-fetched afterwards.
+  - Switching projects during a load discards the stale results.
+  - Nodes whose details failed to load are no longer reported as empty or misconfigured.
+  - Failed loads are listed in the validation panel, and checks that depend on them are skipped.
+  - API requests are capped at 8 concurrent requests and time out after 30 s. GETs are retried on 429/5xx/network errors (honouring `Retry-After`).
 
 ## [0.2.0] - 2026-07-16
 

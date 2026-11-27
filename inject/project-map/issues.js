@@ -186,6 +186,15 @@
     return node.config && typeof node.config === "object" ? node.config : {};
   }
 
+  /**
+   * Chart summaries carry no `config`; it only arrives with the per-node
+   * detail GET. Config-based checks must skip such nodes, otherwise a
+   * missing detail reads as an empty config (phantom "missing" findings).
+   */
+  function hasLoadedConfig(node) {
+    return !!node && typeof node === "object" && !!node.config && typeof node.config === "object";
+  }
+
   function configFlowNode(cfg) {
     if (!cfg || typeof cfg !== "object") return null;
     const fn = cfg.flow_node || cfg.flowNode;
@@ -917,6 +926,8 @@
     const usedRefs = new Set();
     const usedLlmTestProblems = new Map();
     let anyLlmCapableNode = false;
+    // Without every node's config we cannot know an LLM is unused.
+    let anyConfigMissing = false;
 
     function trackUsedLlmTestProblem(target, status, field) {
       const key = llmIssueIdentityKey(target);
@@ -936,6 +947,10 @@
       for (let ni = 0; ni < nodes.length; ni++) {
         const node = nodes[ni];
         if (!node || typeof node !== "object") continue;
+        if (!hasLoadedConfig(node)) {
+          anyConfigMissing = true;
+          continue;
+        }
         const refs = nodeLlmReferences(node);
         if (!refs.length) continue;
         anyLlmCapableNode = true;
@@ -1036,7 +1051,7 @@
     for (let li = 0; li < (llms || []).length; li++) {
       const llm = llms[li];
       const ref = referenceIdOf(llm).trim();
-      if (ref && !usedRefs.has(ref)) {
+      if (ref && !usedRefs.has(ref) && !anyConfigMissing) {
         const status = llmTestStatus(llm);
         if (status === "ok") {
           issues.push(
@@ -1246,6 +1261,7 @@
       for (let ni = 0; ni < nodes.length; ni++) {
         const node = nodes[ni];
         if (!node || typeof node !== "object") continue;
+        if (!hasLoadedConfig(node)) continue;
         const nodeExt = extensionOf(node).trim();
         if (!nodeExt || nodeExt.startsWith("@cognigy")) continue;
         const specKey = nodeExt + "\x00" + typeOf(node);
@@ -1546,6 +1562,8 @@
     const connections = args.connections || [];
     const connectionsByRef = args.connectionsByRef || new Map();
     const extensionSpecs = args.extensionSpecs || new Map();
+    // Inputs that failed to load: their checks would report phantoms.
+    const skip = args.skipChecks || {};
     const scanOpts = {
       chartEntriesByFlowId: args.chartEntriesByFlowId || null,
       getChartCacheEntry: typeof args.getChartCacheEntry === "function" ? args.getChartCacheEntry : null,
@@ -1569,16 +1587,19 @@
           const subIssues = gotoExecuteIssuesForNode(flow, node, byFlowRef, scanOpts);
           for (let k = 0; k < subIssues.length; k++) issues.push(subIssues[k]);
         }
-        const aiIssues = aiAgentToolAnswerIssues(flow, node);
-        for (let k = 0; k < aiIssues.length; k++) issues.push(aiIssues[k]);
-        if (ntype === "switch") {
-          const sw = switchDuplicateCaseIssues(flow, node, byId);
-          for (let k = 0; k < sw.length; k++) issues.push(sw[k]);
+        const configLoaded = hasLoadedConfig(node);
+        if (configLoaded) {
+          const aiIssues = aiAgentToolAnswerIssues(flow, node);
+          for (let k = 0; k < aiIssues.length; k++) issues.push(aiIssues[k]);
+          if (ntype === "switch") {
+            const sw = switchDuplicateCaseIssues(flow, node, byId);
+            for (let k = 0; k < sw.length; k++) issues.push(sw[k]);
+          }
+          const bi = builtinPerNodeIssues(flow, node);
+          for (let k = 0; k < bi.length; k++) issues.push(bi[k]);
         }
-        const bi = builtinPerNodeIssues(flow, node);
-        for (let k = 0; k < bi.length; k++) issues.push(bi[k]);
         const ext = extensionOf(node).trim();
-        if (ext && !ext.startsWith("@cognigy")) {
+        if (ext && !ext.startsWith("@cognigy") && !skip.extensions) {
           const specKey = ext + "\x00" + ntype;
           const spec = extensionSpecs.get(specKey);
           if (!spec) {
@@ -1595,7 +1616,7 @@
                 node: node,
               })
             );
-          } else {
+          } else if (configLoaded) {
             const ei = extensionSpecStructureIssues(flow, node, spec, byId);
             for (let k = 0; k < ei.length; k++) issues.push(ei[k]);
           }
@@ -1609,12 +1630,18 @@
       for (let k = 0; k < fci.length; k++) issues.push(fci[k]);
     }
 
-    const li = llmIssues(flows, llms);
-    for (let k = 0; k < li.length; k++) issues.push(li[k]);
-    const lci = llmConnectionIssues(llms, connectionsByRef);
-    for (let k = 0; k < lci.length; k++) issues.push(lci[k]);
-    const eci = extensionConnectionIssues(flows, extensionSpecs, connections, connectionsByRef);
-    for (let k = 0; k < eci.length; k++) issues.push(eci[k]);
+    if (!skip.llms) {
+      const li = llmIssues(flows, llms);
+      for (let k = 0; k < li.length; k++) issues.push(li[k]);
+    }
+    if (!skip.llms && !skip.connections) {
+      const lci = llmConnectionIssues(llms, connectionsByRef);
+      for (let k = 0; k < lci.length; k++) issues.push(lci[k]);
+    }
+    if (!skip.extensions && !skip.connections) {
+      const eci = extensionConnectionIssues(flows, extensionSpecs, connections, connectionsByRef);
+      for (let k = 0; k < eci.length; k++) issues.push(eci[k]);
+    }
 
     // Match Python ordering: severity desc, then flow name asc.
     issues.sort(function (a, b) {
@@ -1652,6 +1679,7 @@
     flowsByReferenceId,
     nodeExtTypeKey,
     // helpers
+    hasLoadedConfig,
     isBlankStr,
     isValidJsonString,
     configValueEmptyForRequired,

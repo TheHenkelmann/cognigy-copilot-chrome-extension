@@ -369,6 +369,9 @@
     if (map && map._initialized && !gate.mapInitFinished) {
       gate.mapInitFinished = true;
     }
+    // Keep the spinner until the project is fully loaded; issues are only
+    // computed from complete data (init-finished calls back in here).
+    if (map && !map._initialized) return;
 
     if (!gate.namingScanCompleted) return;
 
@@ -473,6 +476,11 @@
       try {
         const detail = (evt && evt.detail) || {};
         console.warn(NAMING_LOG_PREFIX, "project-map error", detail.stage, detail.error);
+      } catch (_) {}
+    });
+    map.addEventListener("load-problems-changed", function () {
+      try {
+        renderValidationWidget();
       } catch (_) {}
     });
 
@@ -4670,6 +4678,57 @@
     return { totals, inFlow, color };
   }
 
+  const LOAD_PROBLEM_STAGE_LABELS = {
+    sync: "Flow-Liste",
+    extensions: "Extensions",
+    llms: "LLMs",
+    connections: "Connections",
+  };
+
+  /**
+   * Tell the user which parts of the project could not be loaded. Checks
+   * depending on them are skipped, so "no issues" there means "unchecked".
+   */
+  function appendLoadProblemsNotice(list) {
+    const map = namingState.map;
+    const problems = map && map.loadProblems;
+    if (!problems || (!problems.stages.length && !problems.flows.length)) return;
+    const box = document.createElement("div");
+    box.style.margin = "6px 8px";
+    box.style.padding = "8px 10px";
+    box.style.borderRadius = "6px";
+    box.style.background = "rgba(255, 170, 0, 0.15)";
+    box.style.border = "1px solid rgba(255, 170, 0, 0.6)";
+    box.style.fontSize = "12px";
+    box.style.lineHeight = "1.4";
+    const title = document.createElement("div");
+    title.style.fontWeight = "600";
+    title.textContent =
+      "Projekt unvollständig geladen — betroffene Prüfungen wurden übersprungen. Hard Refresh versuchen.";
+    box.appendChild(title);
+    const details = [];
+    for (const p of problems.stages) {
+      details.push((LOAD_PROBLEM_STAGE_LABELS[p.stage] || p.stage) + ": " + p.message);
+    }
+    for (const p of problems.flows) {
+      details.push("Flow " + p.flowName + ": " + p.message);
+    }
+    const MAX_LINES = 5;
+    for (const line of details.slice(0, MAX_LINES)) {
+      const row = document.createElement("div");
+      row.style.opacity = "0.85";
+      row.textContent = "• " + line;
+      box.appendChild(row);
+    }
+    if (details.length > MAX_LINES) {
+      const more = document.createElement("div");
+      more.style.opacity = "0.85";
+      more.textContent = "… und " + (details.length - MAX_LINES) + " weitere";
+      box.appendChild(more);
+    }
+    list.appendChild(box);
+  }
+
   function renderValidationWidget() {
     mountValidationWidgetIfNeeded();
     const ui = namingState.validation.ui;
@@ -4791,6 +4850,7 @@
     otherFlowErrors.sort(sortIntegrityIssuesForDisplay);
 
     ui.list.innerHTML = "";
+    appendLoadProblemsNotice(ui.list);
     if (!errorCount) {
       const row = document.createElement("div");
       row.textContent = "No validation issues found.";
@@ -5096,6 +5156,9 @@
     if (!map || typeof map.getFlow !== "function" || typeof map.reloadFlow !== "function") {
       return;
     }
+    // Until the first full load finished every flow looks empty; reloading
+    // them here would only duplicate the init's requests.
+    if (!map.initialized || map.isSyncing) return;
     const targetFlowIds = new Set();
     const flows = Array.isArray(map.flows) ? map.flows : [];
     for (let fi = 0; fi < flows.length; fi++) {
@@ -5665,10 +5728,13 @@
     }, 220);
   }
 
+  /**
+   * Merge a flow list the UI fetched. Additive only: the UI may load a single
+   * page or a filtered list, so flows absent from it are kept (dropping them
+   * produced phantom "missing target flow" findings).
+   */
   function updateFlowsCacheFromItems(items) {
     const previousFlowIds = new Set(namingState.flowsCache.byId.keys());
-    namingState.flowsCache.byId.clear();
-    namingState.flowsCache.byRefId.clear();
     for (const flow of items || []) {
       if (!flow || typeof flow !== "object") continue;
       const id = flow._id || flow.id;
@@ -5681,11 +5747,6 @@
     for (const flowId of nextFlowIds) {
       if (!previousFlowIds.has(flowId)) {
         newFlowIds.push(flowId);
-      }
-    }
-    for (const oldFlowId of previousFlowIds) {
-      if (!nextFlowIds.has(oldFlowId)) {
-        namingState.chartCache.delete(String(oldFlowId));
       }
     }
     namingState.knownFlowIds = nextFlowIds;
@@ -6636,7 +6697,9 @@
         ok: res.ok,
       });
       try {
-        if (method === "GET" && isFlowsListRoute(urlObj)) {
+        // Error bodies (401, 429, 5xx) must never be read as an empty flow
+        // list or an empty chart — that wiped nodes and produced phantom issues.
+        if (method === "GET" && isFlowsListRoute(urlObj) && res.ok) {
           const cloned = res.clone();
           const data = await cloned.json();
           updateFlowsCacheFromItems(Array.isArray(data?.items) ? data.items : []);
@@ -6644,10 +6707,12 @@
         } else if (method === "GET" && isChartRoute(urlObj)) {
           const flowId = extractFlowIdFromPath(urlObj.pathname);
           try {
-            const cloned = res.clone();
-            const data = await cloned.json();
-            setChartCache(flowId, data);
-            console.log(NAMING_LOG_PREFIX, "cached chart", flowId);
+            if (res.ok) {
+              const cloned = res.clone();
+              const data = await cloned.json();
+              setChartCache(flowId, data);
+              console.log(NAMING_LOG_PREFIX, "cached chart", flowId);
+            }
           } catch (e) {
             console.warn(NAMING_LOG_PREFIX, "chart GET response handling failed", e);
           } finally {
@@ -6734,7 +6799,8 @@
         this.addEventListener("readystatechange", async () => {
           if (this.readyState !== 4) return;
           try {
-            if (method === "GET" && isFlowsListRoute(urlObj)) {
+            const xhrOk = this.status >= 200 && this.status < 300;
+            if (method === "GET" && isFlowsListRoute(urlObj) && xhrOk) {
               const data = parseJsonSafe(this.responseText || "");
               if (data && typeof data === "object") {
                 updateFlowsCacheFromItems(Array.isArray(data.items) ? data.items : []);
@@ -6743,7 +6809,7 @@
             } else if (method === "GET" && isChartRoute(urlObj)) {
               const flowId = extractFlowIdFromPath(urlObj.pathname);
               try {
-                const data = parseJsonSafe(this.responseText || "");
+                const data = xhrOk ? parseJsonSafe(this.responseText || "") : null;
                 if (data && typeof data === "object") {
                   setChartCache(flowId, data);
                   console.log(NAMING_LOG_PREFIX, "cached chart (xhr)", flowId);

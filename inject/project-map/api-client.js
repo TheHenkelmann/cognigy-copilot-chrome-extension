@@ -7,7 +7,11 @@
  *   2. tags outgoing requests with `OWN_FETCH_MARKER_HEADER` so the
  *      `state.js` fetch/XHR patches don't re-intercept them, and
  *   3. handles Cognigy's standard `_embedded.<key>` paginated list response
- *      shape with `limit`/`skip` pagination.
+ *      shape with `limit`/`skip` pagination, and
+ *   4. keeps a full project load from flooding the API: at most
+ *      `MAX_CONCURRENT_REQUESTS` requests are in flight across all clients,
+ *      each one times out after `REQUEST_TIMEOUT_MS`, and GETs are retried
+ *      on 429 / 5xx / network errors with backoff (honouring Retry-After).
  *
  * The client is intentionally stateless — base URL and bearer token are
  * passed in via a `getAuth()` getter at construction time so the project-map
@@ -33,6 +37,50 @@
   const OWN_FETCH_MARKER_VALUE = "1";
   const DEFAULT_PAGE_SIZE = 100;
   const LOG_PREFIX = "[CCP project-map api]";
+  const MAX_CONCURRENT_REQUESTS = 8;
+  const REQUEST_TIMEOUT_MS = 30000;
+  const MAX_GET_RETRIES = 3;
+  const RETRY_BASE_DELAY_MS = 500;
+  const MAX_RETRY_DELAY_MS = 10000;
+  const RETRYABLE_STATUSES = [429, 500, 502, 503, 504];
+
+  // Shared by every client so the autofix client and the project-map
+  // client draw from the same budget.
+  const slots = { inFlight: 0, waiters: [] };
+
+  /** `urgent` jumps the queue (user-triggered writes must not wait behind a project load). */
+  function acquireSlot(urgent) {
+    if (slots.inFlight < MAX_CONCURRENT_REQUESTS) {
+      slots.inFlight++;
+      return Promise.resolve();
+    }
+    return new Promise(function (resolve) {
+      if (urgent) slots.waiters.unshift(resolve);
+      else slots.waiters.push(resolve);
+    });
+  }
+
+  function releaseSlot() {
+    const next = slots.waiters.shift();
+    if (next) next();
+    else slots.inFlight--;
+  }
+
+  function sleep(ms) {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, ms);
+    });
+  }
+
+  /** Delay before retry number `attempt` (0-based); Retry-After wins when present. */
+  function retryDelayMs(attempt, retryAfterHeader) {
+    const seconds = Number(retryAfterHeader);
+    if (retryAfterHeader && Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
+    }
+    const base = RETRY_BASE_DELAY_MS * Math.pow(2, attempt);
+    return Math.min(base + Math.floor(Math.random() * 200), MAX_RETRY_DELAY_MS);
+  }
 
   function trimTrailingSlash(s) {
     return String(s || "").replace(/\/+$/, "");
@@ -133,31 +181,70 @@
       };
     }
 
-    async function fetchJson(method, url, body) {
+    /** One request inside a concurrency slot, with timeout. Resolves to { status, ok, text, retryAfter }. */
+    async function fetchOnce(method, url, body) {
+      // Read the token per attempt: a retry picks up a refreshed one.
       const { bearerToken } = currentAuth();
       const headers = buildHeaders(bearerToken);
       if (body !== undefined) headers.set("Content-Type", "application/json");
-      log("fetch", method, url);
-      const init = {
-        method,
-        headers,
-      };
+      const init = { method, headers };
       if (body !== undefined) init.body = JSON.stringify(body);
-      const res = await rawFetch(url, init);
-      if (!res.ok) {
-        const err = new Error(LOG_PREFIX + " " + method + " " + url + " failed: " + res.status);
-        err.status = res.status;
-        err.url = url;
-        throw err;
-      }
-      // 204 No Content
-      if (res.status === 204) return null;
-      const text = await res.text();
-      if (!text) return null;
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      if (controller) init.signal = controller.signal;
+      await acquireSlot(method !== "GET");
+      const timer = controller
+        ? setTimeout(function () {
+            controller.abort();
+          }, REQUEST_TIMEOUT_MS)
+        : null;
       try {
-        return JSON.parse(text);
+        log("fetch", method, url);
+        const res = await rawFetch(url, init);
+        const retryAfter =
+          res.headers && typeof res.headers.get === "function" ? res.headers.get("Retry-After") : null;
+        // Read the body inside the timeout so a stalled stream cannot hang a load.
+        const text = res.ok && res.status !== 204 ? await res.text() : "";
+        return { status: res.status, ok: res.ok, text: text, retryAfter: retryAfter };
+      } finally {
+        if (timer) clearTimeout(timer);
+        releaseSlot();
+      }
+    }
+
+    async function fetchJson(method, url, body) {
+      const retries = method === "GET" ? MAX_GET_RETRIES : 0;
+      let result = null;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          result = await fetchOnce(method, url, body);
+        } catch (e) {
+          // Network failure or timeout (AbortError).
+          if (attempt >= retries) {
+            const err = new Error(
+              LOG_PREFIX + " " + method + " " + url + " failed: " + String((e && e.message) || e)
+            );
+            err.url = url;
+            err.cause = e;
+            throw err;
+          }
+          await sleep(retryDelayMs(attempt, null));
+          continue;
+        }
+        if (result.ok) break;
+        if (attempt >= retries || RETRYABLE_STATUSES.indexOf(result.status) === -1) {
+          const err = new Error(LOG_PREFIX + " " + method + " " + url + " failed: " + result.status);
+          err.status = result.status;
+          err.url = url;
+          throw err;
+        }
+        log("retrying", method, url, result.status);
+        await sleep(retryDelayMs(attempt, result.retryAfter));
+      }
+      if (!result.text) return null;
+      try {
+        return JSON.parse(result.text);
       } catch (e) {
-        return text;
+        return result.text;
       }
     }
 
@@ -277,6 +364,9 @@
     OWN_FETCH_MARKER_HEADER,
     OWN_FETCH_MARKER_VALUE,
     DEFAULT_PAGE_SIZE,
+    MAX_CONCURRENT_REQUESTS,
+    REQUEST_TIMEOUT_MS,
+    MAX_GET_RETRIES,
   };
   pm.normalizeApiItem = normalizeItem;
   pm.createApiClient = createApiClient;

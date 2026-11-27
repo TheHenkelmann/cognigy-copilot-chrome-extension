@@ -1,21 +1,12 @@
 /**
- * Cognigy Project-Map — IndexedDB persistence.
+ * Cognigy Copilot — IndexedDB persistence.
  *
- * One DB (`cognigyCopilot`) with one object store (`projectMaps`) keyed by
- * `project_id`. Payload shape mirrors the Python persistence format:
- *
- *   {
- *     project_id: string,
- *     flows: Array<{ ...flow, last_changed?: number, nodes?: [...] }>,
- *     extensions: Array<{ ...spec }>,
- *     llms: Array<{ ...llm, connection_test?: {...} }>,
- *     connections: Array<{ ...connection }>,
- *     saved_at: number, // ms since epoch
- *   }
- *
- * IndexedDB has hundreds of MB of quota — plenty for our project-map snapshots
- * which are on the order of ~200 KB. Writes are debounced (default 500 ms)
- * so bulk patches don't trigger one `put` per mutation.
+ * One DB (`cognigyCopilot`) with two object stores:
+ *   - `releases` (keyed by `release_name`) — release snapshots, see release.js.
+ *   - `projectMaps` (keyed by `project_id`) — legacy. The project-map used to
+ *     cache itself here; it now always loads from the API and only calls
+ *     `clearProjectMaps()` to purge old entries. The store stays so the DB
+ *     version does not need to change.
  */
 (function ccpProjectMapStorageModule() {
   const CCP = (window.__CCP__ = window.__CCP__ || {});
@@ -29,7 +20,6 @@
   const DB_VERSION = 2;
   const STORE_PROJECT_MAPS = "projectMaps";
   const STORE_RELEASES = "releases";
-  const DEFAULT_DEBOUNCE_MS = 500;
   const LOG_PREFIX = "[CCP project-map storage]";
 
   let openPromise = null;
@@ -121,93 +111,15 @@
     });
   }
 
-  function loadProjectMap(projectId) {
-    if (!projectId) return Promise.resolve(null);
-    return txAsync(STORE_PROJECT_MAPS, "readonly", function (store) {
-      return requestToPromise(store.get(String(projectId))).then(function (val) {
-        return val || null;
-      });
-    }).catch(function (e) {
-      console.warn(LOG_PREFIX, "loadProjectMap failed", projectId, e);
-      return null;
-    });
-  }
-
-  function saveProjectMap(payload) {
-    if (!payload || !payload.project_id) {
-      return Promise.reject(new Error("saveProjectMap: missing project_id"));
-    }
-    const toStore = Object.assign({}, payload, { saved_at: Date.now() });
-    return txAsync(STORE_PROJECT_MAPS, "readwrite", function (store) {
-      return requestToPromise(store.put(toStore));
-    });
-  }
-
-  function deleteProjectMap(projectId) {
-    if (!projectId) return Promise.resolve(false);
-    return txAsync(STORE_PROJECT_MAPS, "readwrite", function (store) {
-      return requestToPromise(store.delete(String(projectId))).then(function () {
-        return true;
-      });
-    }).catch(function (e) {
-      console.warn(LOG_PREFIX, "deleteProjectMap failed", projectId, e);
-      return false;
-    });
-  }
-
-  function listProjectMapKeys() {
-    return txAsync(STORE_PROJECT_MAPS, "readonly", function (store) {
-      return requestToPromise(store.getAllKeys()).then(function (keys) {
-        return (keys || []).map(String);
-      });
-    }).catch(function (e) {
-      console.warn(LOG_PREFIX, "listProjectMapKeys failed", e);
-      return [];
-    });
-  }
-
   /**
-   * Returns a debounced "save now" function plus an explicit `flush()` that
-   * forces an immediate write of the pending payload.
-   * The caller passes the latest snapshot on every `schedule(payload)`.
+   * Remove every cached project map. The project-map no longer persists
+   * (stale caches produced phantom issues); this purges what older
+   * versions stored.
    */
-  function createDebouncedSaver(options) {
-    const opts = options || {};
-    const debounceMs = Number(opts.debounceMs) > 0 ? Number(opts.debounceMs) : DEFAULT_DEBOUNCE_MS;
-    let pendingPayload = null;
-    let timer = null;
-    let inflight = null;
-
-    function doWrite() {
-      timer = null;
-      const payload = pendingPayload;
-      pendingPayload = null;
-      if (!payload) return;
-      inflight = saveProjectMap(payload)
-        .catch(function (e) {
-          console.warn(LOG_PREFIX, "debounced save failed", e);
-        })
-        .then(function () {
-          inflight = null;
-        });
-    }
-
-    function schedule(payload) {
-      pendingPayload = payload;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(doWrite, debounceMs);
-    }
-
-    function flush() {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      doWrite();
-      return inflight || Promise.resolve();
-    }
-
-    return { schedule, flush };
+  function clearProjectMaps() {
+    return txAsync(STORE_PROJECT_MAPS, "readwrite", function (store) {
+      return requestToPromise(store.clear());
+    });
   }
 
   function saveRelease(payload) {
@@ -271,19 +183,11 @@
     DB_VERSION,
     STORE_PROJECT_MAPS,
     STORE_RELEASES,
-    DEFAULT_DEBOUNCE_MS,
   };
 
-  pm.createStorage = function createStorage(options) {
-    const opts = options || {};
-    const saver = createDebouncedSaver({ debounceMs: opts.debounceMs });
+  pm.createStorage = function createStorage() {
     return {
-      loadProjectMap,
-      saveProjectMap,
-      deleteProjectMap,
-      listProjectMapKeys,
-      scheduleSave: saver.schedule,
-      flushSave: saver.flush,
+      clearProjectMaps,
       saveRelease,
       loadRelease,
       deleteRelease,

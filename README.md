@@ -31,6 +31,7 @@ Chrome extension for [Cognigy.AI](https://www.cognigy.com/) — flow visualizati
 
 - Detects **[47 bug patterns](#bug-patterns)** at project and flow level (empty configs, dead paths, missing LLM/connection references, extension structure, GoTo/Execute targets, and more)
 - Integrity panel in the flow editor (FAB) with severity tabs, auto-fix, dismiss rules, and deep links to affected nodes
+- See [Project loading](#project-loading) for when issues appear and what happens when parts of a project fail to load
 
 ### Release Tooling
 
@@ -46,6 +47,12 @@ Chrome extension for [Cognigy.AI](https://www.cognigy.com/) — flow visualizati
 
 - Compares the **current editor state** with **locally stored release snapshots** from release tooling
 - Flow list with status (added / removed / changed), Monaco diff editor, snapshot picker per side with commit message
+
+### Cognigy UI defaults
+
+- After every page load, the Cognigy switches **Show last node** (`showLastNodeLabel`) and **Follow flow** (`followFlowLabel`) are turned off
+- Each switch is held off for 5 seconds after it first appears, which also catches a stored "on" that Cognigy applies after the first render. After that, or as soon as you click it, the switch is left alone, so you can turn it back on for the rest of the session
+- Source: `inject/core/ui-defaults.js` (`SWITCHES_OFF_ON_LOAD`)
 
 ### Code Display
 
@@ -234,6 +241,23 @@ Naming convention violations (`naming_convention_violation`, **Info**) are scann
 | `gotoExecute` | Error    | GoTo or Execute Flow references a missing target flow or node (cross-flow chart check) |
 | `deadPath`    | Warning  | Dead path nodes after terminating nodes in the current flow (chart check)              |
 
+## Project loading
+
+The project map (`inject/project-map/project-map.js`) holds all flows, nodes, extensions, LLMs and connections of the open project. Issue detection runs on this map.
+
+- **Full load on every page load.** There is no persistent cache. Every page load fetches the flow list, every flow's chart and every node's details from the Cognigy API. Project-map entries left in IndexedDB by older versions are deleted. The refresh icon in the integrity panel triggers the same full load.
+- **No issues before the load finished.** The integrity panel stays empty until the first full load is done. A half-loaded project would otherwise show false findings, such as GoTo targets that look missing.
+- **UI traffic during a load.** Flow lists and charts that the Cognigy UI fetches while the extension is still loading are ignored. The load fetches its own complete copy. Flows you edit during a load are fetched again afterwards. Switching projects during a load discards the stale results.
+- **UI traffic after the load.** A flow list from the UI only adds flows. Flows missing from it (for example on a later page) are kept, and flows with a newer `lastChanged` are fetched again completely.
+- **Partial failures.** If a flow chart, node details, extensions, LLMs or connections fail to load, the integrity panel shows an orange notice ("Projekt unvollständig geladen …") listing what is missing. The checks that depend on it are skipped:
+  - Nodes without loaded config get no config checks (no "empty code", "empty say", and so on).
+  - Without LLMs or connections, the LLM checks are skipped.
+  - Without extensions, the extension checks are skipped.
+
+  A hard refresh retries everything.
+
+- **API client** (`inject/project-map/api-client.js`): at most 8 concurrent requests across all clients, 30 s timeout per request. GETs are retried up to 3 times on 429, 5xx and network errors, with backoff that honours `Retry-After`. Writes (POST/PATCH/DELETE) are never retried and jump the queue.
+
 ## Architecture
 
 ```mermaid
@@ -242,15 +266,16 @@ flowchart LR
   INJ --> MOD["inject/* feature modules"]
   CS -->|"chrome.runtime.connect"| SW["background.js service worker"]
   INJ --> MON["Monaco editor vendored"]
-  MOD --> PM["project-map IndexedDB cache"]
+  MOD --> PM["project-map (in memory, full load per page)"]
 ```
 
 | Layer                  | Role                                                           |
 | ---------------------- | -------------------------------------------------------------- |
 | `content.js`           | Injects page scripts, bridges `postMessage` ↔ `chrome.runtime` |
 | `inject.js`            | Loads feature modules into the page context                    |
+| `inject/core/*`        | Logger, API prefix detection, snackbars, Cognigy UI defaults   |
 | `inject/naming/*`      | Validation engine, naming, integrity UI, chart overlays        |
-| `inject/project-map/*` | Flow topology, issue detection, structured JSON builder        |
+| `inject/project-map/*` | Project loading, API client, issue detection, structured JSON  |
 | `inject/release/*`     | Release/snapshot UI and Cognigy REST API client                |
 | `inject/flow-code/*`   | Code tab, JSON rendering from project map                      |
 | `background.js`        | Extension service worker (message routing)                     |
@@ -280,12 +305,17 @@ npm run build    # copies Monaco assets → inject/vendor/monaco/
 ## Development
 
 ```bash
+npm run check         # everything CI runs: lint, format check, typecheck, tests with coverage
 npm run lint          # ESLint
+npm run format        # Prettier --write (run before committing)
 npm run format:check  # Prettier
 npm run typecheck     # tsc --checkJs (scoped)
+npm test              # Vitest
 npm run test:coverage # Vitest + coverage
 npm run build         # Monaco vendor copy
 ```
+
+CI (`.github/workflows/ci.yml`) runs the same steps on every push and pull request to `main`, then `npm run build`. Run `npm run check` before pushing. The most common CI failure is a file that was not formatted with Prettier.
 
 Coverage is split intentionally:
 
@@ -302,15 +332,15 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 - **No telemetry** — the extension does not phone home
 - **No third-party backend** — API calls go directly to your Cognigy instance
 - Cognigy session tokens are intercepted in-page only to call Cognigy's own REST API on your behalf
-- Release snapshots and issue dismissals are stored locally (IndexedDB / `localStorage`)
+- Release snapshots and issue dismissals are stored locally (IndexedDB / `localStorage`). Project data is kept in memory only and fetched again on every page load
 
 ## Permissions
 
-| Permission                            | Why                                                     |
-| ------------------------------------- | ------------------------------------------------------- |
-| `storage`                             | Persist settings, cached project data, releases locally |
-| `*.cognigy.cloud/*`, `*.cognigy.ai/*` | Inject copilot into Cognigy UI                          |
-| `live.ai.telekomcloud.com/*`          | Telekom Cloud Cognigy deployments                       |
+| Permission                            | Why                                   |
+| ------------------------------------- | ------------------------------------- |
+| `storage`                             | Persist settings and releases locally |
+| `*.cognigy.cloud/*`, `*.cognigy.ai/*` | Inject copilot into Cognigy UI        |
+| `live.ai.telekomcloud.com/*`          | Telekom Cloud Cognigy deployments     |
 
 ## Related projects
 
