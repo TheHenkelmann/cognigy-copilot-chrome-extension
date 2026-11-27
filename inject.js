@@ -45,6 +45,7 @@
     "inject/naming/naming-issues.js",
     "inject/naming/issue-autofix.js",
     "inject/naming/node-create-defaults.js",
+    "inject/naming/fab-dock-position.js",
     "inject/naming/state.js",
     "inject/release/release.js",
     "inject/release/release-api.js",

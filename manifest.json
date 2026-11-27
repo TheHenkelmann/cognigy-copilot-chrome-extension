@@ -70,6 +70,7 @@
         "inject/naming/naming-issues.js",
         "inject/naming/issue-autofix.js",
         "inject/naming/node-create-defaults.js",
+        "inject/naming/fab-dock-position.js",
         "inject/naming/cache.js",
         "inject/naming/network-fetch.js",
         "inject/naming/network-xhr.js",

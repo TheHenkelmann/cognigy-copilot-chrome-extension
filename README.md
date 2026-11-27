@@ -32,6 +32,7 @@ Chrome extension for [Cognigy.AI](https://www.cognigy.com/) — flow visualizati
 - Detects **[47 bug patterns](#bug-patterns)** at project and flow level (empty configs, dead paths, missing LLM/connection references, extension structure, GoTo/Execute targets, and more)
 - Integrity panel in the flow editor (FAB) with severity tabs, auto-fix, dismiss rules, and deep links to affected nodes
 - See [Project loading](#project-loading) for when issues appear and what happens when parts of a project fail to load
+- The FAB can be dragged horizontally. Its position is saved as the distance from the right edge. While the node editor or interaction panel is open on the right, the FAB moves to their left, and it moves back once they close (`inject/naming/fab-dock-position.js`)
 
 ### Release Tooling
 

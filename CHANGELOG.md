@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Release build: the automatic snapshot download no longer fails with `401 Unauthorized` on environments whose download link points at the Cognigy API (e.g. `.../snapshots/{id}/downloadNFS/{token}`). The file is fetched with the session's bearer token and saved locally; the token is only sent to the API origin. Other links are still opened directly. The file is saved as `<release name>.csnap` (the only type the snapshot upload accepts) unless the server sends a filename. Release data is stored before the download, so a failed download no longer loses it.
 - Cognigy UIs that call the API under `/v2.0/...` (without `/new`) no longer bypass the extension; the API prefix (`/v2.0` or `/new/v2.0`) is now detected from UI traffic (`inject/core/api-prefix.js`). Base URL and token are only captured from Cognigy hosts.
 - Errors in the fetch/XHR interceptors no longer break the host page's requests.
 - Phantom issues after a page reload (e.g. missing node references that disappeared after a manual refresh):
@@ -33,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Nodes whose details failed to load are no longer reported as empty or misconfigured.
   - Failed loads are listed in the validation panel, and checks that depend on them are skipped.
   - API requests are capped at 8 concurrent requests and time out after 30 s. GETs are retried on 429/5xx/network errors (honouring `Retry-After`).
+- Copilot FAB could get stuck in the middle of the screen and jump back after every drag:
+  - A position saved before a reload could override every later drag. The FAB now saves only where you drop it; moving aside for Cognigy side panels is recalculated and never saved.
+  - The position is now measured from the right edge, so a FAB on the right stays on the right on a wider window or another monitor. The FAB resets to the bottom right once.
+  - Side panels only push the FAB aside with the part that is actually visible and when they sit next to it at the right edge. Panels clipped by a collapsed container no longer count.
 
 ## [0.2.0] - 2026-07-16
 

@@ -1651,13 +1651,23 @@
     });
   }
 
-  const FAB_DOCK_STORAGE_KEY = "cognigyCopilotFabDockLeftPx";
-  const FAB_DOCK_ORIGINAL_LEFT_KEY = "cognigyCopilotFabDockOriginalLeftPx";
-  const FAB_DOCK_MARGIN = 8;
-  /** Extra gap between the FAB dock's right edge and obstructing right-side UI. */
-  const FAB_DOCK_RIGHT_UI_MARGIN = 28;
+  /**
+   * FAB dock position: distance from the viewport's right edge, stored in
+   * `FAB_DOCK_RIGHT_STORAGE_KEY`. The math lives in `fab-dock-position.js`.
+   * Avoiding right-side panels is recomputed on every sync and never stored.
+   */
+  const FAB_DOCK_RIGHT_STORAGE_KEY = "cognigyCopilotFabDockRightPx";
+  /**
+   * Left-based keys of older versions. The "original" key could outlive a
+   * reload and snap the dock back after every drag; both are removed on mount.
+   */
+  const LEGACY_FAB_DOCK_STORAGE_KEYS = ["cognigyCopilotFabDockLeftPx", "cognigyCopilotFabDockOriginalLeftPx"];
   const INTERACTION_PANEL_SELECTOR = "#interactionPanel";
   const EDIT_SIDEBAR_WRAPPER_SELECTOR = "#editSidebarWrapper";
+
+  function fabDockPos() {
+    return CCP.fabDockPosition;
+  }
 
   function getInteractionPanelElement() {
     return document.querySelector(INTERACTION_PANEL_SELECTOR);
@@ -1667,66 +1677,31 @@
     return document.querySelector(EDIT_SIDEBAR_WRAPPER_SELECTOR);
   }
 
-  function isFabDockAvoidanceTargetVisible(el) {
-    if (!el || !el.isConnected) return false;
-    let st = null;
+  function purgeLegacyFabDockStorage() {
     try {
-      st = window.getComputedStyle(el);
-    } catch (_) {
-      return false;
-    }
-    if (!st || st.display === "none" || st.visibility === "hidden") return false;
-    if (Number(st.opacity) === 0) return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0.5 && rect.height > 0.5;
-  }
-
-  function getVisibleRightSidePanelWidth(el) {
-    if (!isFabDockAvoidanceTargetVisible(el)) return 0;
-    const rect = el.getBoundingClientRect();
-    if (rect.width > 0.5) return rect.width;
-    let parsed = NaN;
-    try {
-      parsed = parseFloat(window.getComputedStyle(el).width);
+      for (let i = 0; i < LEGACY_FAB_DOCK_STORAGE_KEYS.length; i++) {
+        localStorage.removeItem(LEGACY_FAB_DOCK_STORAGE_KEYS[i]);
+      }
     } catch (_) {}
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
   }
 
-  function getInteractionPanelWidth() {
-    return getVisibleRightSidePanelWidth(getInteractionPanelElement());
-  }
-
-  function getEditSidebarWrapperWidth() {
-    return getVisibleRightSidePanelWidth(getEditSidebarWrapperElement());
-  }
-
-  /**
-   * Total horizontal space reserved on the right by Cognigy side panels.
-   * `#interactionPanel` may animate its width; `#editSidebarWrapper` is
-   * either fully visible (fixed width) or absent/hidden. When both are
-   * visible we measure the combined obstruction via the leftmost panel
-   * edge so adjacent sidebars stack correctly.
-   */
-  function getFabDockRightReservedWidth() {
-    const rects = [];
-    const interactionEl = getInteractionPanelElement();
-    const editSidebarEl = getEditSidebarWrapperElement();
-    if (interactionEl && isFabDockAvoidanceTargetVisible(interactionEl)) {
-      const rect = interactionEl.getBoundingClientRect();
-      if (rect.width > 0.5) rects.push(rect);
+  /** Width reserved on the right by visible Cognigy side panels next to the dock. */
+  function getFabDockRightReservedWidth(dock) {
+    const pos = fabDockPos();
+    if (!pos) return 0;
+    const rects = [
+      pos.visibleRectOf(getInteractionPanelElement()),
+      pos.visibleRectOf(getEditSidebarWrapperElement()),
+    ];
+    const opts = { viewportWidth: window.innerWidth };
+    if (dock) {
+      const dr = dock.getBoundingClientRect();
+      if (dr.height > 0) {
+        opts.dockTop = dr.top;
+        opts.dockBottom = dr.bottom;
+      }
     }
-    if (editSidebarEl && isFabDockAvoidanceTargetVisible(editSidebarEl)) {
-      const rect = editSidebarEl.getBoundingClientRect();
-      if (rect.width > 0.5) rects.push(rect);
-    }
-    if (!rects.length) return 0;
-
-    let minLeft = window.innerWidth;
-    for (let i = 0; i < rects.length; i++) {
-      if (rects[i].left < minLeft) minLeft = rects[i].left;
-    }
-    const reserved = window.innerWidth - minLeft + FAB_DOCK_RIGHT_UI_MARGIN;
-    return reserved > 0.5 ? reserved : 0;
+    return pos.reservedRightWidth(rects, opts);
   }
 
   function getFabDockWidth(dock) {
@@ -1734,55 +1709,24 @@
     return rect.width > 0 ? rect.width : dock.offsetWidth || 120;
   }
 
-  function getDefaultFabDockLeftPx(dock) {
-    const w = getFabDockWidth(dock);
-    return window.innerWidth - w - 20;
-  }
-
-  /**
-   * The user's "home" dock position — restored once obstructing right-side
-   * panels close. While avoidance is active the original is pinned in
-   * `FAB_DOCK_ORIGINAL_LEFT_KEY`; otherwise we read the normal drag key.
-   */
-  function getFabDockHomeLeftPx(dock) {
+  function readFabDockRightPx() {
     let raw = null;
     try {
-      raw = localStorage.getItem(FAB_DOCK_ORIGINAL_LEFT_KEY) || localStorage.getItem(FAB_DOCK_STORAGE_KEY);
+      raw = localStorage.getItem(FAB_DOCK_RIGHT_STORAGE_KEY);
     } catch (_) {}
-    let left = raw != null ? parseFloat(raw) : NaN;
-    if (!Number.isFinite(left)) {
-      left = getDefaultFabDockLeftPx(dock);
-    }
-    return left;
+    const pos = fabDockPos();
+    return pos ? pos.parseRightPx(raw) : 20;
   }
 
-  function clampFabDockLeft(dock, leftPx, reservedWidthPx) {
-    const w = getFabDockWidth(dock);
-    const reservedW =
-      reservedWidthPx != null && Number.isFinite(Number(reservedWidthPx))
-        ? Number(reservedWidthPx)
-        : getFabDockRightReservedWidth();
-    const panelReserve = reservedW > 0.5 ? reservedW : 0;
-    const maxL = window.innerWidth - w - FAB_DOCK_MARGIN - panelReserve;
-    const minL = FAB_DOCK_MARGIN;
-    return Math.min(maxL, Math.max(minL, leftPx));
-  }
-
-  function computeFabDockLeftWithAvoidance(dock, homeLeftPx, reservedWidthPx) {
-    const reservedW = Number(reservedWidthPx || 0);
-    let left = Number(homeLeftPx);
-    if (!Number.isFinite(left)) {
-      left = getDefaultFabDockLeftPx(dock);
-    }
-    if (reservedW > 0.5) {
-      const w = getFabDockWidth(dock);
-      const obstructionLeftEdge = window.innerWidth - reservedW;
-      const fabRight = left + w;
-      if (fabRight > obstructionLeftEdge) {
-        left = obstructionLeftEdge - w;
-      }
-    }
-    return clampFabDockLeft(dock, left, reservedW);
+  function clampFabDockLeft(dock, leftPx) {
+    const pos = fabDockPos();
+    if (!pos) return leftPx;
+    return pos.clampDragLeftPx({
+      viewportWidth: window.innerWidth,
+      dockWidth: getFabDockWidth(dock),
+      leftPx: leftPx,
+      reservedWidth: getFabDockRightReservedWidth(dock),
+    });
   }
 
   function scheduleFabDockAvoidanceAnimationFrames(dock, durationMs) {
@@ -1808,35 +1752,22 @@
     if (!dock || !dock.isConnected) return;
     // Never fight the user while they are dragging the dock horizontally.
     if (namingState.fabDockDragActive) return;
-
-    const reservedW = getFabDockRightReservedWidth();
-    const homeLeft = getFabDockHomeLeftPx(dock);
-    const w = getFabDockWidth(dock);
-    const obstructionLeftEdge = reservedW > 0.5 ? window.innerWidth - reservedW : window.innerWidth;
-    const overlapsPanel = reservedW > 0.5 && homeLeft + w > obstructionLeftEdge + 0.5;
-
-    if (overlapsPanel) {
-      if (!namingState.fabDockAvoidanceSession) {
-        namingState.fabDockAvoidanceSession = true;
-        try {
-          const storedHome = localStorage.getItem(FAB_DOCK_STORAGE_KEY);
-          const homeToPin =
-            storedHome != null && Number.isFinite(parseFloat(storedHome))
-              ? String(parseFloat(storedHome))
-              : String(homeLeft);
-          localStorage.setItem(FAB_DOCK_ORIGINAL_LEFT_KEY, homeToPin);
-        } catch (_) {}
-      }
-    } else if (reservedW <= 0.5 && namingState.fabDockAvoidanceSession) {
-      namingState.fabDockAvoidanceSession = false;
-      try {
-        localStorage.removeItem(FAB_DOCK_ORIGINAL_LEFT_KEY);
-      } catch (_) {}
+    const pos = fabDockPos();
+    if (!pos) return;
+    const reservedWidth = getFabDockRightReservedWidth(dock);
+    // A panel can collapse through a CSS transition on an ancestor without any
+    // change on the panel itself: keep syncing per frame while the width moves.
+    if (Math.abs(reservedWidth - (namingState.fabDockLastReservedWidth || 0)) > 0.5) {
+      namingState.fabDockLastReservedWidth = reservedWidth;
+      scheduleFabDockAvoidanceAnimationFrames(dock, 900);
     }
-
-    const baseLeft = getFabDockHomeLeftPx(dock);
-    const targetLeft = computeFabDockLeftWithAvoidance(dock, baseLeft, reservedW);
-    dock.style.left = targetLeft + "px";
+    const left = pos.dockLeftPx({
+      viewportWidth: window.innerWidth,
+      dockWidth: getFabDockWidth(dock),
+      rightPx: readFabDockRightPx(),
+      reservedWidth: reservedWidth,
+    });
+    dock.style.left = left + "px";
     updateFabDockAlignment(dock);
   }
 
@@ -2335,11 +2266,11 @@
       } catch (_) {}
       if (wasDrag) {
         const rect = dock.getBoundingClientRect();
-        const left = String(rect.left);
+        const pos = fabDockPos();
         try {
-          localStorage.setItem(FAB_DOCK_STORAGE_KEY, left);
-          if (namingState.fabDockAvoidanceSession) {
-            localStorage.setItem(FAB_DOCK_ORIGINAL_LEFT_KEY, left);
+          if (pos) {
+            const rightPx = pos.rightPxFromDockRight(window.innerWidth, rect.right);
+            localStorage.setItem(FAB_DOCK_RIGHT_STORAGE_KEY, String(rightPx));
           }
         } catch (_) {}
         suppressClicksUntil =
@@ -2675,6 +2606,7 @@
     dock.appendChild(button);
 
     document.documentElement.appendChild(dock);
+    purgeLegacyFabDockStorage();
     applyFabDockPositionFromStorage(dock);
     bindFabDockHorizontalDrag(dock, panel);
     bindInteractionPanelFabAvoidance(dock);
