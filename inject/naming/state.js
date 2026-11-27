@@ -141,6 +141,12 @@
       visualsBound: false,
       repaintQueued: false,
       wheelHandler: null,
+      transitionEndHandler: null,
+      edgeSettleRunning: false,
+      edgeSettleUntil: 0,
+      edgeSettleStableFrames: 0,
+      /** @type {string | null} */
+      edgeSettleSignature: null,
       resizeHandler: null,
       keydownHandler: null,
       chartMutationObserver: null,
@@ -1389,28 +1395,55 @@
       else chart.appendChild(svg);
       ui.chartOverlay = svg;
     }
-    const box = chart.getBoundingClientRect();
-    svg.setAttribute(
-      "viewBox",
-      "0 0 " + Math.max(1, Math.round(box.width)) + " " + Math.max(1, Math.round(box.height))
-    );
+    // No viewBox: user units are the chart's local CSS px. Screen points are mapped
+    // through the SVG's screen CTM, which includes the chart's zoom transform.
+    svg.removeAttribute("viewBox");
     while (svg.firstChild) svg.removeChild(svg.firstChild);
     return svg;
+  }
+
+  /**
+   * Maps a screen point into the overlay's user space. Uses the SVG's screen CTM, so any
+   * zoom/pan transform on the chart or its ancestors is honoured; falls back to plain
+   * offsets from the chart box when the CTM is unavailable.
+   */
+  function createScreenToOverlayMapper(svg, chartRect) {
+    let inv = null;
+    try {
+      const ctm = typeof svg.getScreenCTM === "function" ? svg.getScreenCTM() : null;
+      if (ctm && ctm.a && ctm.d) inv = ctm.inverse();
+    } catch (_) {
+      inv = null;
+    }
+    if (inv && typeof svg.createSVGPoint === "function") {
+      const pt = svg.createSVGPoint();
+      return function (x, y) {
+        pt.x = x;
+        pt.y = y;
+        const r = pt.matrixTransform(inv);
+        return { x: r.x, y: r.y };
+      };
+    }
+    return function (x, y) {
+      return { x: x - chartRect.left, y: y - chartRect.top };
+    };
   }
 
   function drawSameFlowEdges(edges) {
     const svg = getOrCreateChartOverlaySvg();
     const chart = getChartContentElement();
     if (!svg || !chart) return;
-    const chartRect = chart.getBoundingClientRect();
+    const toLocal = createScreenToOverlayMapper(svg, chart.getBoundingClientRect());
     for (const edge of edges) {
       const s = getNodeAnchorRect(edge.sourceNodeId);
       const t = getNodeAnchorRect(edge.targetNodeId);
       if (!s || !t) continue;
-      const sx = s.right - chartRect.left;
-      const sy = s.top + s.height * 0.5 - chartRect.top;
-      const tx = t.left - chartRect.left;
-      const ty = t.top + t.height * 0.5 - chartRect.top;
+      const sp = toLocal(s.right, s.top + s.height * 0.5);
+      const tp = toLocal(t.left, t.top + t.height * 0.5);
+      const sx = sp.x;
+      const sy = sp.y;
+      const tx = tp.x;
+      const ty = tp.y;
       const dx = Math.max(30, Math.abs(tx - sx) * 0.35);
       const d =
         "M " +
@@ -1436,8 +1469,66 @@
       path.setAttribute("stroke", "rgba(37, 99, 235, 0.32)");
       path.setAttribute("stroke-width", "2");
       path.setAttribute("stroke-linecap", "round");
+      path.setAttribute("vector-effect", "non-scaling-stroke");
       svg.appendChild(path);
     }
+  }
+
+  /** Screen positions of the chart and the edge endpoints; changes while zoom/pan animates. */
+  function sameFlowEdgeLayoutSignature(edges) {
+    const parts = [];
+    const chart = getChartContentElement();
+    const push = function (r) {
+      if (r) parts.push(Math.round(r.left), Math.round(r.top), Math.round(r.width));
+      else parts.push("-");
+    };
+    push(chart ? chart.getBoundingClientRect() : null);
+    const n = Math.min(edges.length, 4);
+    for (let i = 0; i < n; i++) {
+      push(getNodeAnchorRect(edges[i].sourceNodeId));
+      push(getNodeAnchorRect(edges[i].targetNodeId));
+    }
+    return parts.join(",");
+  }
+
+  /**
+   * Cognigy animates zoom (CSS transitions), so a single repaint can measure nodes mid-animation
+   * and leave the edges at a stale scale. Redraw only the edges every frame until the layout
+   * has been stable for a few frames (or a time cap is hit).
+   */
+  const EDGE_SETTLE_MAX_MS = 1500;
+  const EDGE_SETTLE_STABLE_FRAMES = 3;
+
+  function scheduleSameFlowEdgeSettle() {
+    const ui = namingState.validation.ui;
+    ui.edgeSettleUntil = Date.now() + EDGE_SETTLE_MAX_MS;
+    ui.edgeSettleStableFrames = 0;
+    if (ui.edgeSettleRunning) return;
+    ui.edgeSettleRunning = true;
+    ui.edgeSettleSignature = null;
+    const tick = function () {
+      const edges = Array.isArray(namingState.validation.sameFlowEdges)
+        ? namingState.validation.sameFlowEdges
+        : [];
+      if (!edges.length || Date.now() > ui.edgeSettleUntil) {
+        ui.edgeSettleRunning = false;
+        return;
+      }
+      const sig = sameFlowEdgeLayoutSignature(edges);
+      if (sig !== ui.edgeSettleSignature) {
+        ui.edgeSettleSignature = sig;
+        ui.edgeSettleStableFrames = 0;
+        drawSameFlowEdges(edges);
+      } else {
+        ui.edgeSettleStableFrames += 1;
+        if (ui.edgeSettleStableFrames >= EDGE_SETTLE_STABLE_FRAMES) {
+          ui.edgeSettleRunning = false;
+          return;
+        }
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
   }
 
   function openIncomingSourcesPopover(anchorBadge, sources) {
@@ -1637,6 +1728,11 @@
       }
     };
 
+    // Zoom/pan transitions end without another style mutation: settle the edges then.
+    ui.transitionEndHandler = function () {
+      scheduleSameFlowEdgeSettle();
+    };
+    chart.addEventListener("transitionend", ui.transitionEndHandler, true);
     chart.addEventListener("wheel", ui.wheelHandler, { passive: true });
     window.addEventListener("resize", ui.resizeHandler, { passive: true });
     window.addEventListener("keydown", ui.keydownHandler, true);
@@ -2316,6 +2412,7 @@
       ? namingState.validation.sameFlowEdges
       : [];
     drawSameFlowEdges(edges);
+    if (edges.length) scheduleSameFlowEdgeSettle();
     applyCurrentFlowErrorHighlight(getVisibleProjectMapIssuesForUi());
     const currentFlowId = getCurrentFlowIdFromLocation();
     const deadPathIds = filterDeadPathNodeIdsByDismissals(

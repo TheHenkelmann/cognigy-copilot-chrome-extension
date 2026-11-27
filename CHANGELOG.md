@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Blue Go To/Execute lines within a flow no longer drift away from their nodes when zooming out:
+  - End points are mapped into the overlay through its screen transform (no `viewBox` estimate), so the chart's zoom is taken into account.
+  - After a zoom or pan, the lines are redrawn every frame until the nodes stop moving. Cognigy's zoom animation used to be measured mid-animation and left stale lines.
+  - Line width stays 2 px at every zoom level.
 - Release build: the automatic snapshot download no longer fails with `401 Unauthorized` on environments whose download link points at the Cognigy API (e.g. `.../snapshots/{id}/downloadNFS/{token}`). The file is fetched with the session's bearer token and saved locally; the token is only sent to the API origin. Other links are still opened directly. The file is saved as `<release name>.csnap` (the only type the snapshot upload accepts) unless the server sends a filename. Release data is stored before the download, so a failed download no longer loses it.
 - Cognigy UIs that call the API under `/v2.0/...` (without `/new`) no longer bypass the extension; the API prefix (`/v2.0` or `/new/v2.0`) is now detected from UI traffic (`inject/core/api-prefix.js`). Base URL and token are only captured from Cognigy hosts.
 - Errors in the fetch/XHR interceptors no longer break the host page's requests.
