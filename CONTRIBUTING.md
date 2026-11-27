@@ -14,11 +14,10 @@ Load the unpacked extension from this directory in `chrome://extensions` (Develo
 ## Quality checks
 
 ```bash
-npm run lint
-npm run format:check
-npm run typecheck
-npm run test:coverage
+npm run check   # lint + format:check + typecheck + test:coverage, same as CI
 ```
+
+CI fails on unformatted files. Run `npm run format` (or `npx prettier --write <files>`) before committing.
 
 ### Coverage policy
 
@@ -29,5 +28,6 @@ npm run test:coverage
 ## Pull requests
 
 - Keep changes focused and include tests for logic changes in `lib/` or pure inject modules.
+- Changes to project loading (`inject/project-map/project-map.js`, `api-client.js`) need regression tests in `tests/project-map-loading.test.js` or `tests/project-map-api-client.test.js`. These use a mocked API client with gated (deferred) responses to reproduce race conditions.
 - Do not commit `node_modules/` or generated Monaco vendor files.
 - Avoid mentioning employers or customer names in code comments or documentation.

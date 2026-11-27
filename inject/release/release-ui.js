@@ -2040,7 +2040,11 @@
 
     // Skip ghosting when almost everything matches — decorations would dominate and help little
     const matchLineCount = matchLines.length;
-    if (matchLineCount > 0 && matchLineCount < totalLines && matchLineCount <= Math.max(40, totalLines * 0.45)) {
+    if (
+      matchLineCount > 0 &&
+      matchLineCount < totalLines &&
+      matchLineCount <= Math.max(40, totalLines * 0.45)
+    ) {
       buildGhostLineRanges(totalLines, matchLines).forEach(function (block) {
         decorations.push({
           range: new monaco.Range(block.start, 1, block.end, 1),
@@ -2108,7 +2112,11 @@
     if (!ctx) return;
     const query = String(ctx.searchQuery || "");
     // Fast path: clear / too short / invalid — sync, no chunking flicker
-    if (!query || query.length < DIFF_SEARCH_MIN_CHARS || (ctx.searchUseRegex && validateDiffSearchRegex(query))) {
+    if (
+      !query ||
+      query.length < DIFF_SEARCH_MIN_CHARS ||
+      (ctx.searchUseRegex && validateDiffSearchRegex(query))
+    ) {
       const hits = computeDiffSearchHitsSync(ctx);
       ctx.searchHits = hits;
       ctx.searchError = hits.error || "";
