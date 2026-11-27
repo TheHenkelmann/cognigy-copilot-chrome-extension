@@ -2652,6 +2652,48 @@
     }
   }
 
+  function saveBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    // Large files: give the browser time to hand the blob to the download manager.
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 60000);
+  }
+
+  /**
+   * Download the snapshot package. Cognigy API links need the bearer token, so they
+   * are fetched with auth and saved from a blob; other links (pre-signed storage URLs)
+   * are opened directly. Snapshot uploads only accept `.csnap` files.
+   */
+  async function startSnapshotDownload(downloadLink, releaseName, detail) {
+    const api = CCP.release.api;
+    const fallbackName = (releaseName || "snapshot") + ".csnap";
+    if (!api.isApiUrl(downloadLink)) {
+      const a = document.createElement("a");
+      a.href = downloadLink;
+      a.target = "_blank";
+      a.rel = "noopener";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      detail.textContent = "Download gestartet.";
+      return;
+    }
+    detail.textContent = "Lade Snapshot herunter…";
+    const file = await api.downloadSnapshotFile(downloadLink);
+    saveBlob(file.blob, file.filename || fallbackName);
+    const mb = file.blob.size / (1024 * 1024);
+    detail.textContent =
+      "Download gestartet (" + (mb >= 0.1 ? mb.toFixed(1) + " MB" : file.blob.size + " B") + ").";
+  }
+
   function downloadTextFile(text, filename) {
     try {
       const blob = new Blob([String(text || "")], { type: "text/plain;charset=utf-8" });
@@ -2977,19 +3019,13 @@
       });
 
       await runStep("download", async function (detail) {
-        if (downloadLink) {
-          const a = document.createElement("a");
-          a.href = downloadLink;
-          a.download = state.releaseName.trim() + ".zip";
-          a.target = "_blank";
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          detail.textContent = "Download gestartet.";
-        } else {
-          detail.textContent = "Download-Link fehlte.";
-        }
+        // Persist first: the release data must not get lost when the download fails.
         await persistReleasePayload({ snapshot_id: snapshotId, download_link: downloadLink });
+        if (!downloadLink) {
+          detail.textContent = "Download-Link fehlte.";
+          return;
+        }
+        await startSnapshotDownload(downloadLink, state.releaseName.trim(), detail);
       });
     } catch (e) {
       console.warn("[CCP release-ui] build failed", e);

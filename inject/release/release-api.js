@@ -212,6 +212,67 @@
     });
   };
 
+  /** Filename from a `Content-Disposition` header, or "" (header missing or not exposed via CORS). */
+  function filenameFromContentDisposition(header) {
+    if (!header) return "";
+    const star = /filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/.exec(header);
+    if (star) {
+      try {
+        return decodeURIComponent(star[1].trim().replace(/^"|"$/g, ""));
+      } catch (_) {}
+    }
+    const plain = /filename\s*=\s*("([^"]*)"|[^;]+)/.exec(header);
+    if (!plain) return "";
+    return (plain[2] != null ? plain[2] : plain[1]).trim();
+  }
+
+  /** True when `link` points at the Cognigy API origin, i.e. needs the bearer token. */
+  api.isApiUrl = function isApiUrl(link) {
+    const auth = getAuth();
+    if (!auth.baseUrl || !link) return false;
+    try {
+      return new URL(String(link), auth.baseUrl + "/").origin === new URL(auth.baseUrl).origin;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  /**
+   * Fetch a snapshot package from the link returned by `createDownloadLink`.
+   * API links (e.g. `/snapshots/{id}/downloadNFS/{token}`) require the bearer
+   * token: opening them in a tab answers 401, so they are fetched with auth.
+   * The token is only ever sent to the API origin.
+   * @returns {Promise<{ blob: Blob, filename: string }>}
+   */
+  api.downloadSnapshotFile = async function downloadSnapshotFile(downloadLink) {
+    const auth = getAuth();
+    if (!auth.baseUrl || !auth.bearerToken) {
+      throw new Error("Cognigy API credentials not available");
+    }
+    if (!api.isApiUrl(downloadLink)) {
+      throw new Error("Download-Link zeigt nicht auf die Cognigy-API");
+    }
+    const url = new URL(String(downloadLink), auth.baseUrl + "/").toString();
+    const headers = new Headers();
+    headers.set("Authorization", auth.bearerToken);
+    // No custom marker header: keeps the request CORS-simple apart from Authorization.
+    const res = await auth.rawFetch(url, { method: "GET", headers: headers });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try {
+        const text = await res.text();
+        const json = text ? JSON.parse(text) : null;
+        detail = (json && (json.detail || json.title)) || text || detail;
+      } catch (_) {}
+      throw new Error("API " + res.status + ": " + detail);
+    }
+    const blob = await res.blob();
+    return {
+      blob: blob,
+      filename: filenameFromContentDisposition(res.headers.get("Content-Disposition")),
+    };
+  };
+
   api.getTask = async function getTask(taskId) {
     return fetchJson("GET", apiBase() + "/tasks/" + String(taskId));
   };
